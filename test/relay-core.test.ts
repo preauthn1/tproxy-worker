@@ -43,7 +43,7 @@ describe('relay session state and flow control', () => {
   it('opens an in-memory Telegram terminator without backend destination arguments', async () => {
     const { core, connector } = fixture();
     await core.receive(encodeFrame(FrameType.Open, 42));
-    expect(connector.open).toHaveBeenCalledWith();
+    expect(connector.open).toHaveBeenCalledWith(42);
   });
 
   it('rejects DATA beyond the initial 4 MiB credit', async () => {
@@ -372,6 +372,86 @@ describe('relay session state and flow control', () => {
       expect(connection.closed).toBe(true);
       expect(sent.flatMap(parseRelayBatch)).toMatchObject([{ type: FrameType.Close, streamId: 1 }]);
     } finally { vi.useRealTimers(); }
+  });
+
+  it('watches several stalled writes with one deadline timer and fails each at its own deadline', async () => {
+    vi.useFakeTimers();
+    try {
+      const connections = [new MockConnection(), new MockConnection()];
+      for (const connection of connections) connection.write = vi.fn(() => new Promise<void>(() => undefined));
+      const queue = [...connections];
+      const sent: Uint8Array[] = [];
+      const core = new RelayCore({
+        connector: { open: () => queue.shift()! }, send: (value) => sent.push(value.slice()), closeCarrier: vi.fn(), writeTimeoutMs: 50
+      });
+      void core.receive(new Uint8Array([...encodeFrame(FrameType.Open, 1), ...encodeFrame(FrameType.Data, 1, new Uint8Array([1]))]));
+      await vi.advanceTimersByTimeAsync(30);
+      const timersWithOneStalledWrite = vi.getTimerCount();
+      void core.receive(new Uint8Array([...encodeFrame(FrameType.Open, 2), ...encodeFrame(FrameType.Data, 2, new Uint8Array([2]))]));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(vi.getTimerCount()).toBe(timersWithOneStalledWrite);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(connections.map((connection) => connection.closed)).toEqual([true, false]);
+      await vi.advanceTimersByTimeAsync(29);
+      expect(connections[1]!.closed).toBe(false);
+      await vi.advanceTimersByTimeAsync(1);
+      expect(connections[1]!.closed).toBe(true);
+      expect(sent.flatMap(parseRelayBatch).filter((frame) => frame.type === FrameType.Close).map((frame) => frame.streamId)).toEqual([1, 2]);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('does not arm a deadline timer per completed write', async () => {
+    vi.useFakeTimers();
+    try {
+      const { core, connection } = fixture();
+      await core.receive(encodeFrame(FrameType.Open, 1));
+      for (let index = 0; index < 8; index++) await core.receive(encodeFrame(FrameType.Data, 1, Uint8Array.of(index)));
+      await vi.advanceTimersByTimeAsync(0);
+      expect(connection.writes).toHaveLength(8);
+      // One write watchdog plus one pending WINDOW flush, regardless of the number of writes.
+      expect(vi.getTimerCount()).toBeLessThanOrEqual(2);
+      core.close();
+      expect(vi.getTimerCount()).toBe(0);
+    } finally { vi.useRealTimers(); }
+  });
+
+  it('frames a whole backend read in place when the connection provides header headroom', async () => {
+    class HeadroomConnection extends MockConnection { readonly readHeadroom = 8; }
+    const connection = new HeadroomConnection();
+    const sent: Uint8Array[] = [];
+    const core = new RelayCore({ connector: { open: () => connection }, send: (value) => sent.push(value), closeCarrier: vi.fn() });
+    await core.receive(encodeFrame(FrameType.Open, 5));
+    const backing = new Uint8Array(8 + 3);
+    backing.set([7, 8, 9], 8);
+    connection.emit(backing.subarray(8));
+    await settle();
+    expect(sent).toHaveLength(1);
+    expect(sent[0]!.buffer).toBe(backing.buffer);
+    expect(parseRelayBatch(sent[0]!)).toEqual([{ type: FrameType.Data, streamId: 5, payload: new Uint8Array([7, 8, 9]) }]);
+    // Without headroom in the yielded view the payload is copied instead of overwriting foreign bytes.
+    const tight = new Uint8Array([1, 2, 3, 4]);
+    connection.emit(tight.subarray(1));
+    await settle();
+    expect(sent[1]!.buffer).not.toBe(tight.buffer);
+    expect(tight[0]).toBe(1);
+    expect(parseRelayBatch(sent[1]!)).toEqual([{ type: FrameType.Data, streamId: 5, payload: new Uint8Array([2, 3, 4]) }]);
+    core.close();
+  });
+
+  it('copies split frames even when the connection provides headroom', async () => {
+    class HeadroomConnection extends MockConnection { readonly readHeadroom = 8; }
+    const connection = new HeadroomConnection();
+    const sent: Uint8Array[] = [];
+    const core = new RelayCore({ connector: { open: () => connection }, send: (value) => sent.push(value), closeCarrier: vi.fn() });
+    await core.receive(encodeFrame(FrameType.Open, 1));
+    const backing = new Uint8Array(8 + 64 * 1024 + 5).fill(3);
+    connection.emit(backing.subarray(8));
+    await settle();
+    const frames = sent.flatMap(parseRelayBatch);
+    expect(frames.map((frame) => frame.payload.byteLength)).toEqual([64 * 1024, 5]);
+    expect(sent.every((value) => value.buffer !== backing.buffer)).toBe(true);
+    core.close();
   });
 
   it('closes all backends when the session closes', async () => {

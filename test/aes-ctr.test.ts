@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 import { webcrypto } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { StreamingAes256Ctr } from '../src/aes-ctr';
+import { DIRECT_TRANSFORM_BYTES, KEYSTREAM_PREFETCH_BYTES, StreamingAes256Ctr } from '../src/aes-ctr';
 import { concatenate } from './obfuscated2-vectors';
 
 async function reference(key: Uint8Array, counter: Uint8Array, input: Uint8Array): Promise<Uint8Array> {
@@ -34,5 +34,50 @@ describe('StreamingAes256Ctr', () => {
     const cipher = await StreamingAes256Ctr.create(key, counter);
     const output = concatenate(await cipher.transform(new Uint8Array([1])), await cipher.transform(new Uint8Array(15).fill(2)), await cipher.transform(new Uint8Array([3])));
     expect(output).toEqual(await reference(key, counter, concatenate(new Uint8Array([1]), new Uint8Array(15).fill(2), new Uint8Array([3]))));
+  });
+
+  it('is byte-exact when small prefetched chunks and large direct chunks interleave', async () => {
+    const key = Uint8Array.from({ length: 32 }, (_, index) => (index * 11 + 5) & 0xff);
+    // Low counter half is 2^64 - 2, so the stream carries into the high half.
+    const counter = new Uint8Array(16).fill(0xff);
+    counter.set([1, 2, 3, 4, 5, 6, 7, 8]);
+    counter[15] = 0xfe;
+    const sizes = [3, DIRECT_TRANSFORM_BYTES, 1, DIRECT_TRANSFORM_BYTES + 5, 15, 64 * 1024, 64 * 1024 + 7, 200, KEYSTREAM_PREFETCH_BYTES + 1, 9, DIRECT_TRANSFORM_BYTES - 1, 16, 4096 * 5];
+    const input = Uint8Array.from({ length: sizes.reduce((sum, size) => sum + size, 0) }, (_, index) => (index * 31 + 7) & 0xff);
+    const expected = await reference(key, counter, input);
+    for (const headroom of [0, 8]) {
+      const cipher = await StreamingAes256Ctr.create(key, counter);
+      const output: Uint8Array[] = [];
+      let offset = 0;
+      for (const size of sizes) {
+        const chunk = await cipher.transform(input.subarray(offset, offset + size), headroom);
+        expect(chunk.byteLength).toBe(size);
+        expect(chunk.byteOffset).toBeGreaterThanOrEqual(headroom);
+        output.push(chunk.slice());
+        offset += size;
+      }
+      expect(concatenate(...output)).toEqual(expected);
+      cipher.close();
+    }
+  });
+
+  it('does not let a returned buffer alias retained keystream', async () => {
+    const key = new Uint8Array(32).fill(9);
+    const counter = new Uint8Array(16).fill(1);
+    const input = new Uint8Array(DIRECT_TRANSFORM_BYTES + 20).fill(0x5a);
+    const expected = await reference(key, counter, input);
+    const cipher = await StreamingAes256Ctr.create(key, counter);
+    const first = await cipher.transform(input.subarray(0, DIRECT_TRANSFORM_BYTES + 3), 8);
+    // The caller owns the whole returned buffer and may overwrite it (frame header, zeroing).
+    new Uint8Array(first.buffer).fill(0);
+    const second = await cipher.transform(input.subarray(DIRECT_TRANSFORM_BYTES + 3));
+    expect(second).toEqual(expected.subarray(DIRECT_TRANSFORM_BYTES + 3));
+  });
+
+  it('rejects use after close', async () => {
+    const cipher = await StreamingAes256Ctr.create(new Uint8Array(32), new Uint8Array(16));
+    cipher.close();
+    await expect(cipher.transform(new Uint8Array(DIRECT_TRANSFORM_BYTES))).rejects.toThrow(/closed/);
+    await expect(cipher.transform(new Uint8Array(1))).rejects.toThrow(/closed/);
   });
 });

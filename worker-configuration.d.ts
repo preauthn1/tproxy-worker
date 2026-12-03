@@ -11,6 +11,7 @@ declare namespace Cloudflare {
     CARRIER_MODE?: string;
     DIAGNOSTICS?: string;
     WSS_FALLBACK?: string;
+    LANE_IDLE_SECONDS?: string;
     BOOTSTRAPS: DurableObjectNamespace;
     SESSIONS: DurableObjectNamespace;
   }

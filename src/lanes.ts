@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-import { FrameType, MAX_BATCH_FRAMES } from './frame';
+import { FrameType, MAX_BATCH_FRAMES, readUint32 } from './frame';
 import { DEFAULT_WEBSOCKET_BATCHER_OPTIONS, WebSocketBatcher } from './ws-batcher';
 
 /** Official websocket-lanes per-lane bounds (tproxy-server PROTOCOL.md). */
@@ -42,7 +42,7 @@ export function validateLaneMessage(bytes: Uint8Array, streamId: number, firstMe
     if (bytes.byteLength - offset < 8 || frames >= MAX_BATCH_FRAMES) return 'malformed batch';
     const type = bytes[offset]!;
     const id = (bytes[offset + 1]! << 16) | (bytes[offset + 2]! << 8) | bytes[offset + 3]!;
-    const size = new DataView(bytes.buffer, bytes.byteOffset + offset + 4, 4).getUint32(0);
+    const size = readUint32(bytes, offset + 4);
     const end = offset + 8 + size;
     if (end > bytes.byteLength) return 'malformed batch';
     if (id !== streamId) return 'cross-lane frame';
@@ -100,7 +100,7 @@ export class LaneRouter {
   route(batch: Uint8Array, control = false): void {
     let offset = 0;
     while (offset + 8 <= batch.byteLength) {
-      const size = new DataView(batch.buffer, batch.byteOffset + offset + 4, 4).getUint32(0);
+      const size = readUint32(batch, offset + 4);
       const end = offset + 8 + size;
       if (end > batch.byteLength) return;
       const type = batch[offset]!;

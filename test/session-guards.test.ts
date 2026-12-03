@@ -93,4 +93,26 @@ describe('session resource guards', () => {
       liveness.stop();
     } finally { vi.useRealTimers(); }
   });
+
+  it('records activity without re-arming a timer per message and still pings one full period after it', async () => {
+    vi.useFakeTimers();
+    try {
+      const ping = vi.fn();
+      const close = vi.fn();
+      const liveness = new IdleLiveness(20, ping, close);
+      liveness.start();
+      const setTimer = vi.spyOn(globalThis, 'setTimeout');
+      await vi.advanceTimersByTimeAsync(15);
+      for (let index = 0; index < 100; index++) liveness.touch();
+      expect(setTimer).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(19);
+      expect(ping).not.toHaveBeenCalled();
+      await vi.advanceTimersByTimeAsync(1);
+      expect(ping).toHaveBeenCalledTimes(1);
+      await vi.advanceTimersByTimeAsync(20);
+      expect(close).toHaveBeenCalledTimes(1);
+      setTimer.mockRestore();
+      liveness.stop();
+    } finally { vi.useRealTimers(); }
+  });
 });

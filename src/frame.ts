@@ -15,12 +15,38 @@ export function encodeFrame(type: FrameType, streamId: number, payload: Uint8Arr
   if (!Number.isInteger(streamId) || streamId < 0 || streamId > 0xffffff) throw new Error('stream id exceeds 24 bits');
   if (payload.byteLength > MAX_FRAME_PAYLOAD) throw new Error('frame payload exceeds limit');
   const result = new Uint8Array(FRAME_HEADER_BYTES + payload.byteLength);
-  result[0] = type;
-  result[1] = streamId >>> 16;
-  result[2] = streamId >>> 8;
-  result[3] = streamId;
-  new DataView(result.buffer).setUint32(4, payload.byteLength);
+  writeHeader(result, 0, type, streamId, payload.byteLength);
   result.set(payload, FRAME_HEADER_BYTES);
+  return result;
+}
+
+function writeHeader(target: Uint8Array, offset: number, type: FrameType, streamId: number, length: number): void {
+  target[offset] = type;
+  target[offset + 1] = streamId >>> 16;
+  target[offset + 2] = streamId >>> 8;
+  target[offset + 3] = streamId;
+  target[offset + 4] = length >>> 24;
+  target[offset + 5] = length >>> 16;
+  target[offset + 6] = length >>> 8;
+  target[offset + 7] = length;
+}
+
+/** Big-endian uint32 without allocating a DataView. */
+export function readUint32(input: Uint8Array, offset: number): number {
+  return input[offset]! * 0x1000000 + ((input[offset + 1]! << 16) | (input[offset + 2]! << 8) | input[offset + 3]!);
+}
+
+/**
+ * Frames `payload` without copying it by writing the header into the
+ * FRAME_HEADER_BYTES that precede it in its buffer. The caller must exclusively
+ * own those bytes (see TelegramConnection.readHeadroom).
+ */
+export function encodeFrameInPlace(type: FrameType, streamId: number, payload: Uint8Array): Uint8Array {
+  if (!Number.isInteger(streamId) || streamId < 0 || streamId > 0xffffff) throw new Error('stream id exceeds 24 bits');
+  if (payload.byteLength > MAX_FRAME_PAYLOAD) throw new Error('frame payload exceeds limit');
+  if (payload.byteOffset < FRAME_HEADER_BYTES) throw new Error('frame payload has no header headroom');
+  const result = new Uint8Array(payload.buffer, payload.byteOffset - FRAME_HEADER_BYTES, FRAME_HEADER_BYTES + payload.byteLength);
+  writeHeader(result, 0, type, streamId, payload.byteLength);
   return result;
 }
 
@@ -31,8 +57,7 @@ function parseBatch(input: Uint8Array): Frame[] {
   while (offset < input.byteLength) {
     if (frames.length >= MAX_BATCH_FRAMES) throw new Error('frame batch contains too many frames');
     if (input.byteLength - offset < FRAME_HEADER_BYTES) throw new Error('incomplete frame header');
-    const view = new DataView(input.buffer, input.byteOffset + offset, FRAME_HEADER_BYTES);
-    const length = view.getUint32(4);
+    const length = readUint32(input, offset + 4);
     if (length > MAX_FRAME_PAYLOAD) throw new Error('frame payload exceeds limit');
     const end = offset + FRAME_HEADER_BYTES + length;
     if (end > input.byteLength) throw new Error('incomplete frame payload');
@@ -48,16 +73,14 @@ function parseBatch(input: Uint8Array): Frame[] {
 
 export function windowAmount(payload: Uint8Array): number {
   if (payload.byteLength !== 4) throw new Error('WINDOW payload must be four bytes');
-  const amount = new DataView(payload.buffer, payload.byteOffset, 4).getUint32(0);
+  const amount = readUint32(payload, 0);
   if (amount === 0) throw new Error('WINDOW delta must be nonzero');
   return amount;
 }
 
 export function windowPayload(amount: number): Uint8Array<ArrayBuffer> {
   if (!Number.isInteger(amount) || amount <= 0 || amount > 0xffffffff) throw new Error('invalid WINDOW delta');
-  const result = new Uint8Array(new ArrayBuffer(4));
-  new DataView(result.buffer).setUint32(0, amount);
-  return result;
+  return Uint8Array.of(amount >>> 24, amount >>> 16, amount >>> 8, amount) as Uint8Array<ArrayBuffer>;
 }
 
 export function parseClientBatch(input: Uint8Array): Frame[] {

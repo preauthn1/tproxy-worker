@@ -125,11 +125,11 @@ function batcherMetrics(): Array<Record<string, number | string>> {
 
 async function aesBenchmarks(): Promise<TimedResult[]> {
   const results: TimedResult[] = [];
-  for (const size of [4 * 1024, 64 * 1024, 512 * 1024]) {
-    const iterations = Math.max(8, Math.floor((32 * 1024 * 1024) / size));
+  for (const size of [256, 4 * 1024, 64 * 1024, 512 * 1024]) {
+    const iterations = Math.min(20_000, Math.max(8, Math.floor((32 * 1024 * 1024) / size)));
     const cipher = await StreamingAes256Ctr.create(new Uint8Array(32), new Uint8Array(16));
     const input = new Uint8Array(size);
-    results.push(await timedAsync(`AES-CTR ${size / 1024}KiB chunks`, iterations * size, 'bytes', async () => {
+    results.push(await timedAsync(`AES-CTR ${size >= 1024 ? `${size / 1024}KiB` : `${size}B`} chunks`, iterations * size, 'bytes', async () => {
       for (let index = 0; index < iterations; index++) await cipher.transform(input);
     }));
     cipher.close();
@@ -158,6 +158,49 @@ async function relayBenchmark(): Promise<TimedResult> {
   });
   core.close();
   return result;
+}
+
+/** Backend reads -> RelayCore framing -> WebSocketBatcher, with and without header headroom. */
+async function downlinkBenchmarks(): Promise<TimedResult[]> {
+  const chunk = 64 * 1024;
+  const iterations = 2_000;
+  const results: TimedResult[] = [];
+  for (const headroom of [0, 8]) {
+    let wake: (() => void) | undefined;
+    let remaining = 0;
+    let finished: (() => void) | undefined;
+    class Connection implements TelegramConnection {
+      readonly readHeadroom = headroom;
+      async write(data: Uint8Array): Promise<void> { void data; }
+      async *read(): AsyncIterable<Uint8Array> {
+        for (;;) {
+          while (remaining === 0) await new Promise<void>((resolve) => { wake = resolve; });
+          remaining--;
+          // A fresh buffer per read, as the cipher produces.
+          yield new Uint8Array(chunk + headroom).subarray(headroom);
+          if (remaining === 0) finished?.();
+        }
+      }
+      close(): void { /* benchmark no-op */ }
+    }
+    let emitted = 0;
+    const batcher = new WebSocketBatcher((value) => { emitted += value.byteLength; }, DEFAULT_WEBSOCKET_BATCHER_OPTIONS);
+    const core = new RelayCore({ connector: { open: () => new Connection() }, send: (batch, control) => batcher.send(batch, control), closeCarrier: () => undefined });
+    await core.receive(encodeFrame(FrameType.Open, 1));
+    const credit = encodeFrame(FrameType.Window, 1, Uint8Array.of(0, 0x10, 0, 0));
+    const round = 16; // 1 MiB per round, re-credited each round so the pump never stalls
+    results.push(await timedAsync(`downlink 64KiB reads, ${headroom ? 'in-place header' : 'copied frame'}`, iterations * chunk, 'bytes', async () => {
+      for (let done = 0; done < iterations; done += round) {
+        await new Promise<void>((resolve) => { finished = resolve; remaining = round; wake?.(); });
+        batcher.flush();
+        await core.receive(credit);
+      }
+    }));
+    if (emitted !== iterations * (chunk + 8)) throw new Error(`downlink benchmark emitted ${emitted} bytes`);
+    core.close();
+    batcher.close();
+  }
+  return results;
 }
 
 async function relayHolMetrics(): Promise<Record<string, number | string>> {
@@ -227,6 +270,7 @@ async function main(): Promise<void> {
   for (const metric of batcherMetrics()) process.stdout.write(`${JSON.stringify(metric)}\n`);
   for (const result of await aesBenchmarks()) printTimed(result);
   printTimed(await relayBenchmark());
+  for (const result of await downlinkBenchmarks()) printTimed(result);
   process.stdout.write(`${JSON.stringify(await relayHolMetrics())}\n`);
 }
 

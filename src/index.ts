@@ -46,8 +46,18 @@ const MAX_BOOTSTRAPS = 512;
 const BOOTSTRAP_RATE_WINDOW_MS = 60_000;
 const BOOTSTRAP_RATE_BURST = 256;
 const IDLE_PERIOD_MS = 75_000;
-// A lanes session with no attached lane is reclaimed after this long (client vanished without DELETE).
-const LANE_IDLE_MS = 5 * 60_000;
+// A lane with no inbound message for this long is treated as a vanished client and closed.
+// Telegram clients ping every connection well inside this window; a non-hibernating
+// WebSocket bills Durable Object duration for as long as it stays attached.
+const DEFAULT_LANE_IDLE_MS = 10 * 60_000;
+const LANE_SWEEP_MAX_MS = 60_000;
+
+function laneIdleMs(env: Env): number {
+  const raw = env.LANE_IDLE_SECONDS;
+  if (raw === undefined || raw.trim() === '') return DEFAULT_LANE_IDLE_MS;
+  const seconds = Number(raw);
+  return Number.isFinite(seconds) && seconds >= 0 ? Math.min(seconds, 24 * 60 * 60) * 1000 : DEFAULT_LANE_IDLE_MS;
+}
 
 type ConnectorFactory = (secret: Uint8Array) => TelegramConnectorLike;
 const connectorFactories = new WeakMap<RelaySession, ConnectorFactory>();
@@ -94,6 +104,9 @@ export class BootstrapRegistry {
   readonly #env: Env;
   readonly #createTails = new Map<string, Promise<void>>();
   #issueTail: Promise<void> = Promise.resolve();
+  // Kept in memory: a burst keeps the object alive, so the window survives exactly as long
+  // as it matters, and each issuance saves one billed row write.
+  readonly #rate = { start: 0, count: 0 };
 
   constructor(state: DurableObjectState, env: Env) { this.#state = state; this.#env = env; }
 
@@ -137,14 +150,18 @@ export class BootstrapRegistry {
 
   async #issue(token: string, issuanceIp: string, carrierMode: CarrierMode): Promise<Response> {
     const now = Date.now();
-    const rate = await this.#state.storage.get<{ start: number; count: number }>('bootstrap-rate') ?? { start: now, count: 0 };
+    const rate = this.#rate;
     if (now - rate.start >= BOOTSTRAP_RATE_WINDOW_MS) { rate.start = now; rate.count = 0; }
     const active = await this.#activeBootstraps(now);
     if (active.length >= MAX_BOOTSTRAPS || rate.count >= BOOTSTRAP_RATE_BURST) return new Response(null, { status: 429, headers: { 'Retry-After': '1' } });
     const entry: BootstrapEntry = { expiresAt: now + BOOTSTRAP_TTL_MS, issuanceIp, used: false, carrierMode };
     rate.count++;
-    await this.#state.storage.put({ [`bootstrap:${token}`]: entry, 'bootstrap-rate': rate });
-    await this.#scheduleAlarm(active.map(([, value]) => value.expiresAt).concat(entry.expiresAt));
+    await this.#state.storage.put(`bootstrap:${token}`, entry);
+    // Every entry has the same TTL, so a pending alarm already covers the earliest expiry;
+    // setAlarm is a billed row write and is only needed when no alarm is pending.
+    if (active.length === 0 || (await this.#state.storage.getAlarm()) === null) {
+      await this.#scheduleAlarm(active.map(([, value]) => value.expiresAt).concat(entry.expiresAt));
+    }
     return new Response(null, { status: 204 });
   }
 
@@ -223,7 +240,10 @@ export class RelaySession {
   #closing: Promise<void> | undefined;
   #router: LaneRouter | undefined;
   readonly #laneQueues = new Map<number, SerializedInboundQueue<Uint8Array>>();
-  #laneIdle: ReturnType<typeof setTimeout> | undefined;
+  /** Last inbound activity per lane (epoch ms), for the vanished-client sweep. */
+  readonly #laneSeen = new Map<number, { at: number }>();
+  readonly #laneIdleMs: number;
+  #laneSweep: ReturnType<typeof setTimeout> | undefined;
   #sid = '';
   #openedAt = 0;
   #lanesOpened = 0;
@@ -234,6 +254,7 @@ export class RelaySession {
     this.#env = env;
     configureDiagnostics(env.DIAGNOSTICS);
     this.#sid = state.id.toString().slice(0, 8);
+    this.#laneIdleMs = laneIdleMs(env);
     state.blockConcurrencyWhile(async () => {
       this.#config = await state.storage.get<SessionConfig>('config');
       if (this.#config && this.#config.expiresAt <= Date.now()) { this.#config = undefined; await state.storage.deleteAll(); }
@@ -338,19 +359,7 @@ export class RelaySession {
   /** websocket-lanes: one WebSocket per shared stream id, all sharing this session's RelayCore. */
   #acceptLane(streamId: number): Response {
     if (!Number.isSafeInteger(streamId) || streamId <= 0 || streamId > 0xffffff) return new Response(null, { status: 404 });
-    if (!this.#router) {
-      const router = new LaneRouter(DEFAULT_LIMITS.maxStreams);
-      this.#router = router;
-      this.#core = this.#createCore((batch, control) => {
-        try { router.route(batch, control); }
-        catch (error) {
-          // Per-lane downlink overflow isolates only that lane.
-          if (error instanceof LaneOverflow) this.#dropLane(error.streamId, 1011, 'lane overflow');
-          else void this.#close();
-        }
-      });
-    }
-    const router = this.#router;
+    const router = this.#router ??= new LaneRouter(DEFAULT_LIMITS.maxStreams);
     if (!router.canAttach(streamId)) {
       this.#lanesRejected++;
       diag('lane_rejected', { sid: this.#sid, stream: streamId, active: router.size, reused: router.has(streamId) ? 'active' : 'closed_or_full' });
@@ -363,7 +372,18 @@ export class RelaySession {
     server.accept({ allowHalfOpen: true });
     server.binaryType = 'arraybuffer';
     router.attach(streamId, server);
-    this.#cancelLaneIdle();
+    // The core is created with the first lane and released when the last one detaches.
+    this.#core ??= this.#createCore((batch, control) => {
+      try { router.route(batch, control); }
+      catch (error) {
+        // Per-lane downlink overflow isolates only that lane.
+        if (error instanceof LaneOverflow) this.#dropLane(error.streamId, 1011, 'lane overflow');
+        else void this.#close();
+      }
+    });
+    const seen = { at: Date.now() };
+    this.#laneSeen.set(streamId, seen);
+    this.#scheduleLaneSweep();
     const queue = new SerializedInboundQueue<Uint8Array>({
       maxBytes: LANE_MAX_PENDING_BYTES,
       maxItems: LANE_MAX_PENDING_ITEMS,
@@ -387,6 +407,7 @@ export class RelaySession {
     });
     this.#laneQueues.set(streamId, queue);
     server.addEventListener('message', (event) => {
+      seen.at = Date.now();
       if (typeof event.data === 'string') { this.#dropLane(streamId, 1003, 'binary messages required'); return; }
       const owned = event.data instanceof ArrayBuffer;
       const bytes = owned
@@ -404,19 +425,37 @@ export class RelaySession {
     const queue = this.#laneQueues.get(streamId);
     if (queue || this.#router?.has(streamId)) diag('lane_closed', { sid: this.#sid, stream: streamId, code, reason: reason || 'peer_close', active: Math.max(0, (this.#router?.size ?? 1) - 1) });
     if (queue) { this.#laneQueues.delete(streamId); queue.clear(); }
+    this.#laneSeen.delete(streamId);
     this.#router?.detach(streamId, code, reason);
     try { this.#core?.abortStream(streamId); } catch { /* already closed */ }
-    if (this.#router && this.#router.size === 0 && !this.#closing) this.#scheduleLaneIdle();
+    if (this.#router && this.#router.size === 0 && !this.#closing) this.#releaseIdleRelay();
   }
 
-  #scheduleLaneIdle(): void {
-    if (this.#laneIdle) return;
-    this.#laneIdle = setTimeout(() => { this.#laneIdle = undefined; if (this.#router?.size === 0) void this.#close(1001, 'idle timeout'); }, LANE_IDLE_MS);
+  /**
+   * No lane is attached: drop the relay core and every timer so the object holds no
+   * WebSocket, socket or timer and stops accruing duration. The session itself stays
+   * valid (config is in storage, used lane ids stay in the router) until DELETE or its
+   * expiry alarm; the next lane simply builds a new core.
+   */
+  #releaseIdleRelay(): void {
+    if (this.#laneSweep) clearTimeout(this.#laneSweep);
+    this.#laneSweep = undefined;
+    const core = this.#core;
+    this.#core = undefined;
+    try { core?.close(); } catch { /* release must continue */ }
   }
 
-  #cancelLaneIdle(): void {
-    if (this.#laneIdle) clearTimeout(this.#laneIdle);
-    this.#laneIdle = undefined;
+  #scheduleLaneSweep(): void {
+    if (this.#laneSweep || this.#laneIdleMs <= 0) return;
+    const idleMs = this.#laneIdleMs;
+    this.#laneSweep = setTimeout(() => {
+      this.#laneSweep = undefined;
+      const now = Date.now();
+      for (const [streamId, seen] of [...this.#laneSeen]) {
+        if (now - seen.at >= idleMs) this.#dropLane(streamId, 1001, 'lane idle');
+      }
+      if (this.#laneSeen.size && !this.#closing) this.#scheduleLaneSweep();
+    }, Math.max(1_000, Math.min(LANE_SWEEP_MAX_MS, idleMs / 2)));
   }
 
   async #close(code = 1000, reason = ''): Promise<void> {
@@ -427,7 +466,9 @@ export class RelaySession {
       this.#socket = undefined;
       this.#liveness?.stop();
       this.#liveness = undefined;
-      this.#cancelLaneIdle();
+      if (this.#laneSweep) clearTimeout(this.#laneSweep);
+      this.#laneSweep = undefined;
+      this.#laneSeen.clear();
       for (const queue of this.#laneQueues.values()) queue.clear();
       this.#laneQueues.clear();
       const router = this.#router;
@@ -500,8 +541,9 @@ async function createSession(request: Request, env: Env, host: string): Promise<
   if (stateless) return stateless;
   const region = tokenRegion(token);
   const registry = registryStub(env.BOOTSTRAPS, region);
-  const lookup = await registry.fetch(internalRequest('/lookup', token, { method: 'POST' }));
-  if (!lookup.ok) return hidden(env);
+  // The body is bounded (Content-Length check, 64 bytes, deadline), so it is read first and
+  // the registry validates the token in the same /create call: one Durable Object request
+  // per session instead of a separate /lookup round trip.
   const contentLength = request.headers.get('Content-Length');
   if (contentLength && (!/^(0|[1-9][0-9]*)$/.test(contentLength) || Number(contentLength) > CREATE_BODY_LIMIT)) return hidden(env);
   let body: Uint8Array;

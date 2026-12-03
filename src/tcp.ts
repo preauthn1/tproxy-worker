@@ -29,8 +29,9 @@ class CloudflareTelegramConnection implements DirectTelegramConnection {
         const { done, value } = await byob.read(new Uint8Array(buffer));
         if (done) return;
         if (!value?.byteLength) continue;
-        const output = value.byteLength >= RELAY_DATA_CHUNK / 2 ? value : value.slice();
-        yield output;
+        // The view is valid only until the next pull: the buffer is reused for the next
+        // read. The sole consumer (MtProxyTerminator) transforms it into a new buffer first.
+        yield value;
         buffer = value.buffer instanceof ArrayBuffer && value.buffer.byteLength >= RELAY_DATA_CHUNK ? value.buffer : new ArrayBuffer(RELAY_DATA_CHUNK);
       }
     } catch (error) {

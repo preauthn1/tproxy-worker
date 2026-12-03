@@ -5,6 +5,7 @@ import { StreamingAes256Ctr } from './aes-ctr';
 import { telegramDcCandidates, type TelegramEndpoint } from './telegram-dc';
 import type { DialLimiter } from './dial-limiter';
 import { diag, errorKind } from './diag';
+import { FRAME_HEADER_BYTES } from './frame';
 
 const HEADER_BYTES = 64;
 const DEFAULT_HANDSHAKE_TIMEOUT_MS = 30_000;
@@ -89,6 +90,8 @@ export class MtProxyTerminator implements DirectTelegramConnection {
   readonly #handshakeTimer: ReturnType<typeof setTimeout>;
   readonly #options: MtProxyOptions;
   readonly #abort = new AbortController();
+  /** read() yields freshly encrypted buffers with room for a relay frame header in front. */
+  readonly readHeadroom = FRAME_HEADER_BYTES;
 
   constructor(secret: Uint8Array, dialer: TelegramDialer, options: MtProxyOptions | number = {}) {
     this.#options = typeof options === 'number' ? { handshakeTimeoutMs: options } : options;
@@ -133,7 +136,7 @@ export class MtProxyTerminator implements DirectTelegramConnection {
     if (this.#closed || !this.#connection || !this.#outbound) return;
     for await (const clear of this.#connection.read()) {
       if (this.#closed) return;
-      yield await this.#outbound.transform(clear);
+      yield await this.#outbound.transform(clear, FRAME_HEADER_BYTES);
     }
   }
 

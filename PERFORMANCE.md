@@ -162,3 +162,100 @@ completed one write; after release stream 1 had two writes with ordered checksum
 threshold. The upload benchmark was reduced from 500 to 60 batches so its total
 input stays within the protocol's initial 4 MiB receive credit; it does not
 synthetically grant credit that the peer did not receive.
+
+## Phase 3: Workers Free budget and per-byte cost (2026-12)
+
+### What is scarce on Workers Free
+
+From the Cloudflare Durable Objects pricing and Workers limits pages (read
+2026-12-03): Durable Object duration 13,000 GB-s/day (billed at 128 MB, so about
+28 object-hours per day in total), 100,000 Durable Object requests/day (HTTP,
+alarms, and incoming WebSocket messages at 20:1; outgoing messages are free),
+100,000 Worker requests/day, 100,000 rows written/day (`put`, `delete` and
+`setAlarm` each count), 5 million rows read/day. A WebSocket accepted without the
+Hibernation API bills duration for as long as it is connected, and this relay
+cannot hibernate because its TCP sockets and cipher state live in memory.
+
+Duration is therefore the binding quota, then requests, then row writes. CPU is
+not a daily quota for the Durable Object backend, but it bounds throughput and
+decides how long a `LANES_BACKEND=stateless` lane survives.
+
+### Changes
+
+Duration:
+
+- With no lane attached, `RelaySession` now closes its `RelayCore` and holds no
+  WebSocket, socket or timer. Previously a 5-minute `setTimeout` kept the object
+  resident after every last-lane close and then destroyed the session. The
+  session now stays valid until `DELETE` or its expiry alarm at no duration cost.
+- A lane with no inbound message for `LANE_IDLE_SECONDS` (default 600) is closed
+  with 1001. One sweep timer per session checks all lanes; each message only
+  stores a timestamp. This bounds what a client that vanished without a TCP close
+  can bill. It is a behavior change: verify on the test deployment that normal
+  idle connections are not affected before relying on the default.
+
+Requests and rows:
+
+- `POST /api/v1/session` reads its bounded body first and makes one registry
+  call (`/create`) instead of `/lookup` then `/create`. An unknown token still
+  costs exactly one Durable Object request, as before.
+- The bootstrap rate window is kept in memory instead of storage (a burst keeps
+  the object resident, so the window lives as long as it matters), and
+  `setAlarm` is skipped when an alarm is already pending. Issuance writes one
+  row instead of three in steady state.
+
+Per-byte CPU:
+
+- `StreamingAes256Ctr` hands inputs of at least 6 KiB to WebCrypto directly,
+  zero-padded to block boundaries. The padding's ciphertext is the unused
+  keystream of the last block and is kept for the next call. This removes the
+  zero buffer, the output buffer and the JavaScript XOR pass. Smaller inputs
+  keep the 16 KiB keystream prefetch. The counter block is derived from the
+  initial counter and the byte position.
+- The cipher can return its output with 8 bytes of headroom; the downlink writes
+  the relay frame header there instead of copying the payload into a new frame.
+  A read that must be split by credit or the 64 KiB frame size is still copied.
+- The TCP reader no longer copies reads under 32 KiB; its only consumer
+  transforms each view into a new buffer before the next read.
+- Backend write deadlines use one watchdog timer per `RelayCore` instead of a
+  `setTimeout`, `clearTimeout` and `Promise.race` per write.
+- `IdleLiveness.touch()` records a timestamp instead of re-arming a timer per
+  inbound message.
+- Frame parsing, lane routing and lane validation read lengths without
+  allocating a `DataView` per frame.
+- Bridge page, lanes mode: a downlink message is validated by a scan instead of
+  copying every frame, and a single-frame uplink message is queued without a copy.
+
+### Measurements
+
+AES-CTR in local workerd (`wrangler dev --local`, wrangler 4.125.0), a scratch
+Worker running N transforms per request, timed with curl, best of five. These are
+local single-machine numbers, not production throughput.
+
+| Chunk size | Before | After |
+| --- | ---: | ---: |
+| 256 B | 308 MiB/s | 330 MiB/s |
+| 1 KiB | 594 MiB/s | 678 MiB/s |
+| 4 KiB | 1,008 MiB/s | 1,002 MiB/s |
+| 8 KiB | 1,037 MiB/s | 1,257 MiB/s |
+| 16 KiB | 1,268 MiB/s | 2,083-2,178 MiB/s |
+| 64 KiB, block-aligned | 1,935 MiB/s | 3,561-3,931 MiB/s |
+| 65,500 B, unaligned | 1,718 MiB/s | 2,859-2,975 MiB/s |
+
+Rows up to 4 KiB use the unchanged prefetch path; their differences are within
+run-to-run noise. The 6 KiB threshold was chosen from this sweep: direct
+encryption was slower at 4 KiB and faster from 6 KiB up.
+
+`npm run bench` on Node.js is too noisy on this host to rank the downlink change
+(three runs: 3,025 vs 4,599, 2,512 vs 3,124, 2,583 vs 2,435 MiB/s for copied vs
+in-place framing). In Node the direct AES path is slower for 4 KiB chunks than
+the prefetch path because each WebCrypto call crosses the thread pool, which is
+why the threshold was tuned in workerd.
+
+### Not changed
+
+- The 512 KiB downlink batcher still copies frames when it merges them.
+- Telegram endpoints are still dialed in sequence rather than raced, to stay
+  inside the outbound connection limits.
+- `websocket-lanes` stays the default. `CARRIER_MODE=websocket` uses one Worker
+  request and one Durable Object request per session instead of one per stream.

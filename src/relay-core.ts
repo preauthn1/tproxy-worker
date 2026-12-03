@@ -1,5 +1,5 @@
 import { diag, errorKind } from './diag';
-import { FrameType, INITIAL_STREAM_CREDIT, RELAY_DATA_CHUNK, encodeFrame, parseClientBatch, windowAmount, windowPayload, type Frame } from './frame';
+import { FRAME_HEADER_BYTES, FrameType, INITIAL_STREAM_CREDIT, RELAY_DATA_CHUNK, encodeFrame, encodeFrameInPlace, parseClientBatch, windowAmount, windowPayload, type Frame } from './frame';
 import { GrainCollector } from './grain';
 import { DEFAULT_LIMITS, QUEUE_ITEM_COST, type RelayLimits } from './limits';
 
@@ -8,11 +8,23 @@ export const WINDOW_FLUSH_DELAY_MS = 20;
 const MAX_STREAM_PENDING_BYTES = 8 * 1024 * 1024;
 const MAX_STREAM_PENDING_ITEMS = 1024;
 const WRITER_WORK_ITEMS = 256;
+const DEFAULT_WRITE_TIMEOUT_MS = 30_000;
+
+function wakeAll(waiters: Array<() => void>): void {
+  if (waiters.length === 0) return;
+  for (const wake of waiters.splice(0)) wake();
+}
 
 export interface TelegramConnection {
   write(data: Uint8Array): Promise<void>;
   read(): AsyncIterable<Uint8Array>;
   close(): void;
+  /**
+   * When set, every view yielded by read() starts at least this many bytes into a
+   * buffer that the reader exclusively owns, so a frame header can be written in
+   * front of the payload instead of copying it.
+   */
+  readonly readHeadroom?: number;
 }
 
 export interface TelegramConnectorLike {
@@ -29,7 +41,10 @@ interface StreamState {
   writes: Array<Uint8Array | undefined>;
   writeHead: number;
   writerRunning: boolean;
-  writeWaiters: Array<() => void>;
+  /** Resolves the idle writer pump; a stream has at most one writer. */
+  writeWake: (() => void) | undefined;
+  /** Epoch ms by which the in-flight backend write must settle; 0 when none is in flight. */
+  writeDeadline: number;
   pendingWriteCost: number;
   pendingWriteItems: number;
   pendingWindow: number;
@@ -68,11 +83,14 @@ export class RelayCore {
   #pendingDownlinkBytes = 0;
   readonly #downlinkWaiters: Array<() => void> = [];
   #windowTimer: ReturnType<typeof setTimeout> | undefined;
+  #writeTimer: ReturnType<typeof setTimeout> | undefined;
+  readonly #writeTimeoutMs: number;
   #ended = false;
 
   constructor(options: RelayCoreOptions) {
     this.#options = options;
     this.#limits = options.limits ?? DEFAULT_LIMITS;
+    this.#writeTimeoutMs = options.writeTimeoutMs ?? DEFAULT_WRITE_TIMEOUT_MS;
   }
 
   get pendingBytes(): number { return this.#pendingBytes; }
@@ -181,7 +199,8 @@ export class RelayCore {
             writes: [],
             writeHead: 0,
             writerRunning: false,
-            writeWaiters: [],
+            writeWake: undefined,
+            writeDeadline: 0,
             pendingWriteCost: 0,
             pendingWriteItems: 0,
             pendingWindow: 0,
@@ -214,8 +233,8 @@ export class RelayCore {
             const acknowledged = Math.min(amount, stream.pendingDownlinkBytes);
             stream.pendingDownlinkBytes -= acknowledged;
             this.#pendingDownlinkBytes -= acknowledged;
-            for (const wake of stream.creditWaiters.splice(0)) wake();
-            for (const wake of this.#downlinkWaiters.splice(0)) wake();
+            wakeAll(stream.creditWaiters);
+            wakeAll(this.#downlinkWaiters);
           }
         } else if (frame.type === FrameType.Close) {
           const stream = this.#streams.get(frame.streamId);
@@ -231,10 +250,10 @@ export class RelayCore {
           stream.pendingWriteCost += cost;
           stream.pendingWriteItems++;
           stream.writes.push(grain);
-          for (const wake of stream.writeWaiters.splice(0)) wake();
           unusedBytes -= cost;
           unusedItems--;
         }
+        this.#wakeWriter(stream);
         this.#startWriter(id, stream);
       }
     } finally {
@@ -248,16 +267,27 @@ export class RelayCore {
     this.#background(this.#runWriter(id, stream));
   }
 
+  #wakeWriter(stream: StreamState): void {
+    const wake = stream.writeWake;
+    if (!wake) return;
+    stream.writeWake = undefined;
+    wake();
+  }
+
   async #runWriter(id: number, stream: StreamState): Promise<void> {
     let processed = 0;
     try {
       while (!this.#ended && this.#streams.get(id) === stream) {
         const value = stream.writes[stream.writeHead];
         if (!value) {
-          await new Promise<void>((resolve) => stream.writeWaiters.push(resolve));
+          await new Promise<void>((resolve) => { stream.writeWake = resolve; });
           continue;
         }
-        await this.#writeWithDeadline(stream.connection, value);
+        // One shared watchdog timer enforces the deadline; no per-write timer or race.
+        stream.writeDeadline = Date.now() + this.#writeTimeoutMs;
+        if (!this.#writeTimer) this.#armWriteTimer(this.#writeTimeoutMs);
+        await stream.connection.write(value);
+        stream.writeDeadline = 0;
         if (this.#ended || this.#streams.get(id) !== stream) return;
         stream.writes[stream.writeHead++] = undefined;
         const cost = value.byteLength + QUEUE_ITEM_COST;
@@ -281,6 +311,27 @@ export class RelayCore {
       stream.closeReason ??= `backend_write: ${errorKind(error)}`;
       this.#closeStream(id, true, stream);
     } finally { stream.writerRunning = false; }
+  }
+
+  #armWriteTimer(delayMs: number): void {
+    this.#writeTimer = setTimeout(() => {
+      this.#writeTimer = undefined;
+      if (this.#ended) return;
+      const now = Date.now();
+      let next = Infinity;
+      let expired: Array<[number, StreamState]> | undefined;
+      for (const entry of this.#streams) {
+        const deadline = entry[1].writeDeadline;
+        if (deadline === 0) continue;
+        if (deadline <= now) (expired ??= []).push(entry);
+        else if (deadline < next) next = deadline;
+      }
+      if (expired) for (const [id, stream] of expired) {
+        stream.closeReason ??= `backend_write: ${errorKind(new Error('Telegram write deadline exceeded'))}`;
+        this.#closeStream(id, true, stream);
+      }
+      if (next !== Infinity && !this.#writeTimer && !this.#ended) this.#armWriteTimer(Math.max(1, next - now));
+    }, delayMs);
   }
 
   #backendDrained(id: number, stream: StreamState, amount: number): void {
@@ -313,6 +364,7 @@ export class RelayCore {
 
   async #pumpBackend(id: number, streamIdentity: StreamState): Promise<void> {
     const connection = streamIdentity.connection;
+    const inPlace = (connection.readHeadroom ?? 0) >= FRAME_HEADER_BYTES;
     try {
       for await (const value of connection.read()) {
         if (this.#ended || this.#streams.get(id) !== streamIdentity) return;
@@ -339,11 +391,14 @@ export class RelayCore {
             stream.sendCredit,
             this.#limits.maxPendingBytes - this.#pendingDownlinkBytes
           );
-          const payload = value.subarray(offset, offset + length);
           stream.sendCredit -= length;
           stream.pendingDownlinkBytes += length;
           this.#pendingDownlinkBytes += length;
-          this.#options.send(encodeFrame(FrameType.Data, id, payload), false);
+          // A whole backend read that fits one frame is framed in place; splits are copied.
+          const frame = inPlace && offset === 0 && length === value.byteLength && value.byteOffset >= FRAME_HEADER_BYTES
+            ? encodeFrameInPlace(FrameType.Data, id, value)
+            : encodeFrame(FrameType.Data, id, value.subarray(offset, offset + length));
+          this.#options.send(frame, false);
           offset += length;
         }
       }
@@ -374,11 +429,12 @@ export class RelayCore {
     stream.pendingWindow = 0;
     stream.writes = [];
     stream.writeHead = 0;
-    for (const wake of stream.writeWaiters.splice(0)) wake();
+    stream.writeDeadline = 0;
+    this.#wakeWriter(stream);
     this.#rememberClosed(id);
     stream.connection.close();
-    for (const wake of stream.creditWaiters.splice(0)) wake();
-    for (const wake of this.#downlinkWaiters.splice(0)) wake();
+    wakeAll(stream.creditWaiters);
+    wakeAll(this.#downlinkWaiters);
     this.#cancelWindowTimerIfIdle();
     if (notify) this.#sendControl(encodeFrame(FrameType.Close, id));
   }
@@ -414,19 +470,6 @@ export class RelayCore {
     this.#closed.add(id);
   }
 
-  async #writeWithDeadline(connection: TelegramConnection, grain: Uint8Array): Promise<void> {
-    const timeoutMs = this.#options.writeTimeoutMs ?? 30_000;
-    let timer: ReturnType<typeof setTimeout> | undefined;
-    try {
-      await Promise.race([
-        connection.write(grain),
-        new Promise<never>((_, reject) => {
-          timer = setTimeout(() => reject(new Error('Telegram write deadline exceeded')), timeoutMs);
-        })
-      ]);
-    } finally { if (timer) clearTimeout(timer); }
-  }
-
   /** Close one backend stream without notifying the carrier (its lane socket is already gone). */
   abortStream(id: number): void { this.#closeStream(id, false); }
 
@@ -437,16 +480,19 @@ export class RelayCore {
     this.#ended = true;
     if (this.#windowTimer) clearTimeout(this.#windowTimer);
     this.#windowTimer = undefined;
+    if (this.#writeTimer) clearTimeout(this.#writeTimer);
+    this.#writeTimer = undefined;
     for (const stream of this.#streams.values()) {
       stream.connection.close();
-      for (const wake of stream.creditWaiters.splice(0)) wake();
-      for (const wake of stream.writeWaiters.splice(0)) wake();
+      stream.writeDeadline = 0;
+      wakeAll(stream.creditWaiters);
+      this.#wakeWriter(stream);
     }
     this.#streams.clear();
     this.#options.connector.close?.();
     this.#pendingBytes = 0;
     this.#pendingItems = 0;
     this.#pendingDownlinkBytes = 0;
-    for (const wake of this.#downlinkWaiters.splice(0)) wake();
+    wakeAll(this.#downlinkWaiters);
   }
 }

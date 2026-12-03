@@ -23,12 +23,14 @@ Commercial support is available at
 </html>
 `;
 
+const NGINX_WELCOME_BYTES = String(new TextEncoder().encode(NGINX_WELCOME).byteLength);
+
 export function publicResponse(_title: string, status = 200): Response {
   return new Response(NGINX_WELCOME, {
     status,
     headers: {
       'Content-Type': 'text/html; charset=utf-8',
-      'Content-Length': String(new TextEncoder().encode(NGINX_WELCOME).byteLength),
+      'Content-Length': NGINX_WELCOME_BYTES,
       'Cache-Control': status === 200 ? 'public, max-age=300' : 'no-store',
       'Server': 'nginx',
       'X-Content-Type-Options': 'nosniff'

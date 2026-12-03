@@ -36,7 +36,8 @@ class WssTelegramConnection implements DirectTelegramConnection {
   readonly #socket: WebSocket;
   readonly #tx: StreamingAes256Ctr;
   readonly #rx: StreamingAes256Ctr;
-  readonly #queue: Uint8Array[] = [];
+  #queue: Array<Uint8Array | undefined> = [];
+  #queueHead = 0;
   #queuedBytes = 0;
   #waiter: (() => void) | undefined;
   #ended = false;
@@ -86,8 +87,10 @@ class WssTelegramConnection implements DirectTelegramConnection {
   async *read(): AsyncIterable<Uint8Array> {
     for (;;) {
       if (this.#closed) return;
-      const value = this.#queue.shift();
+      const value = this.#queue[this.#queueHead];
       if (value) {
+        this.#queue[this.#queueHead++] = undefined;
+        if (this.#queueHead === this.#queue.length) { this.#queue = []; this.#queueHead = 0; }
         this.#queuedBytes -= value.byteLength;
         yield await this.#rx.transform(value);
         continue;
@@ -101,7 +104,8 @@ class WssTelegramConnection implements DirectTelegramConnection {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    this.#queue.length = 0;
+    this.#queue = [];
+    this.#queueHead = 0;
     this.#queuedBytes = 0;
     try { this.#socket.close(1000, 'closed'); } catch { /* already closed */ }
     this.#tx.close();

@@ -7,10 +7,19 @@ export interface HostEnv {
   ALLOW_ANY_HOST?: string | undefined;
 }
 
+let cachedHostsKey: string | undefined;
+let cachedHosts: string[] = [];
+
+/** Parsed once per isolate for a given configuration instead of on every request. */
 function configuredHosts(env: HostEnv): string[] {
-  return [env.PUBLIC_HOSTNAME ?? '', ...(env.PUBLIC_HOSTNAMES ?? '').split(',')]
-    .map((value) => value.trim().toLowerCase().replace(/\.$/, ''))
-    .filter(Boolean);
+  const key = `${env.PUBLIC_HOSTNAME ?? ''}\n${env.PUBLIC_HOSTNAMES ?? ''}`;
+  if (key !== cachedHostsKey) {
+    cachedHosts = [env.PUBLIC_HOSTNAME ?? '', ...(env.PUBLIC_HOSTNAMES ?? '').split(',')]
+      .map((value) => value.trim().toLowerCase().replace(/\.$/, ''))
+      .filter(Boolean);
+    cachedHostsKey = key;
+  }
+  return cachedHosts;
 }
 
 /**

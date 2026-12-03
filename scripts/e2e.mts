@@ -12,6 +12,7 @@ const origin = new URL(rawOrigin);
 const streams = Number(streamsText || 3);
 const DC = Number(process.env.DC || 2);
 const HOLD_MS = Number(process.env.HOLD_MS || 0); // keep lanes open and re-probe periodically
+// REOPEN=1: after all lanes close, open another one. IDLE_EXPECT_MS=n: expect a silent lane to be closed (1001) within n ms.
 const secret = decodeSecret(secretText);
 const mtSecret = secret.byteLength === 17 ? secret.slice(1) : secret.slice(0, 16);
 
@@ -144,6 +145,30 @@ if (mode === 'websocket-lanes') {
     late.close();
   }
   for (const ws of sockets) ws.close();
+  if (process.env.REOPEN) {
+    // With every lane closed the session releases its relay; it must come back for a new lane
+    // and still refuse a stream id that was already used.
+    await new Promise((r) => setTimeout(r, 1000));
+    const again = await openSocket(`tproxy-lane-v1.${token}.${streams + 10}`);
+    console.log(ms(), 'lane after idle release: resPQ in', (await runStream(streams + 10, again, false)).toFixed(0), 'ms');
+    const reused = await openSocket(`tproxy-lane-v1.${token}.1`).then((ws) => { ws.close(); return true; }, () => false);
+    if (reused) throw new Error('closed lane id was accepted again');
+    console.log(ms(), 'reused lane id refused');
+    again.close();
+  }
+  const idleExpect = Number(process.env.IDLE_EXPECT_MS || 0);
+  if (idleExpect > 0) {
+    // Run the worker with LANE_IDLE_SECONDS set low: a silent lane must be closed by the relay.
+    const idle = await openSocket(`tproxy-lane-v1.${token}.${streams + 20}`);
+    const startIdle = performance.now();
+    const code = await new Promise<number>((resolve, reject) => {
+      const timer = setTimeout(() => reject(new Error('idle lane was not closed')), idleExpect);
+      idle.addEventListener('close', (event) => { clearTimeout(timer); resolve((event as CloseEvent).code); });
+      void runStream(streams + 20, idle, false).catch(() => undefined);
+    });
+    console.log(ms(), `idle lane closed by relay code=${code} after`, (performance.now() - startIdle).toFixed(0), 'ms');
+    if (code !== 1001) throw new Error(`unexpected idle close code ${code}`);
+  }
 } else {
   const ws = await openSocket(`tproxy-v1.${token}`);
   console.log(ms(), 'shared socket open');

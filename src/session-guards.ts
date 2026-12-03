@@ -27,7 +27,7 @@ export class SerializedInboundQueue<T> {
     if (bytes < 0 || this.#pendingBytes + bytes > this.#options.maxBytes || this.pendingItems >= this.#options.maxItems) return false;
     this.#pendingBytes += bytes;
     this.#values.push({ value, bytes });
-    void this.#run();
+    if (!this.#running) void this.#run();
     return true;
   }
 
@@ -122,6 +122,7 @@ export class IdleLiveness {
   #timer: ReturnType<typeof setTimeout> | undefined;
   #awaitingActivity = false;
   #stopped = true;
+  #lastActivity = 0;
 
   constructor(periodMs: number, ping: () => void, close: () => void) {
     this.#periodMs = periodMs;
@@ -129,19 +130,23 @@ export class IdleLiveness {
     this.#close = close;
   }
 
-  start(): void { this.#stopped = false; this.#schedule(); }
-  touch(): void { this.#awaitingActivity = false; if (!this.#stopped) this.#schedule(); }
+  start(): void { this.#stopped = false; this.#lastActivity = Date.now(); this.#schedule(this.#periodMs); }
+  /** Called per inbound message: records activity only; the pending timer re-arms itself when it fires. */
+  touch(): void { this.#awaitingActivity = false; this.#lastActivity = Date.now(); }
   stop(): void { this.#stopped = true; if (this.#timer) clearTimeout(this.#timer); this.#timer = undefined; }
 
-  #schedule(): void {
+  #schedule(delayMs: number): void {
     if (this.#timer) clearTimeout(this.#timer);
     this.#timer = setTimeout(() => {
       this.#timer = undefined;
       if (this.#stopped) return;
+      const idleMs = Date.now() - this.#lastActivity;
+      if (idleMs < this.#periodMs) { this.#schedule(this.#periodMs - idleMs); return; }
       if (this.#awaitingActivity) { this.#close(); this.stop(); return; }
       this.#awaitingActivity = true;
+      this.#lastActivity = Date.now();
       this.#ping();
-      this.#schedule();
-    }, this.#periodMs);
+      this.#schedule(this.#periodMs);
+    }, delayMs);
   }
 }

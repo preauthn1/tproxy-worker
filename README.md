@@ -16,6 +16,16 @@ The implemented carrier is multiplexed `carrier_mode=websocket`. The repository 
 - Workers Paid 账户可在 `wrangler.jsonc` 加 `limits.cpu_ms`；Free 账户部署会拒绝该字段。
 - 轻量校验：`npx tsx scripts/verify-stateless.mts`、`scripts/verify-lanes.mts`、`scripts/bridge-*-sim.mjs`、`scripts/e2e.mts`。
 
+## 2026-12 更新：Workers Free 额度与性能
+
+Free 计划下最先耗尽的是 Durable Object **时长**（13,000 GB-s/天，按 128 MB 计约 28 个 DO 小时/天）：非休眠 WebSocket 只要连着就计时长。其次是请求数（Worker 与 DO 各 100,000/天；每条 lane 的建立各算 1 次，上行 WebSocket 消息按 20:1 计，下行不计）和写入行（100,000/天，`put`/`delete`/`setAlarm` 均计）。
+
+- 最后一条 lane 断开后，会话立即释放 relay 与全部定时器，对象不再占用时长；会话本身在 `DELETE` 或 6 小时到期前仍然有效，下一条 lane 会重建 relay（原先是保留 5 分钟定时器后销毁会话）。
+- `LANE_IDLE_SECONDS`（默认 600，`0` 关闭）：一条 lane 连续这么久没有任何上行消息即视为客户端已消失并关闭（1001），避免僵尸连接全天计时长。Telegram 客户端对每条连接都会定期 ping，正常连接不会触发。
+- 会话创建少一次 DO 往返（去掉单独的 `/lookup`），bootstrap 签发少写两行（速率窗口放内存；已有待触发 alarm 时不重复 `setAlarm`）。
+- 数据路径：大块数据由 WebCrypto 直接加解密（不再生成密钥流后在 JS 里 XOR），下行帧头原地写入密文缓冲区（少一次整块拷贝），写超时改为每会话一个看门狗定时器。详见 `PERFORMANCE.md`。
+- 请求数敏感时可设 `CARRIER_MODE=websocket`：整个会话只占 1 次 WebSocket 建立请求，代价是流之间有队头阻塞。
+
 ## 架构
 
 ```text
