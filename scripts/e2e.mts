@@ -163,8 +163,8 @@ if (mode === 'websocket-lanes') {
     const startIdle = performance.now();
     const code = await new Promise<number>((resolve, reject) => {
       const timer = setTimeout(() => reject(new Error('idle lane was not closed')), idleExpect);
+      // The lane stays completely silent (no OPEN), so only the relay's idle sweep can close it.
       idle.addEventListener('close', (event) => { clearTimeout(timer); resolve((event as CloseEvent).code); });
-      void runStream(streams + 20, idle, false).catch(() => undefined);
     });
     console.log(ms(), `idle lane closed by relay code=${code} after`, (performance.now() - startIdle).toFixed(0), 'ms');
     if (code !== 1001) throw new Error(`unexpected idle close code ${code}`);
