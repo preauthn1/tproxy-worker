@@ -9,9 +9,25 @@ export const KEYSTREAM_PREFETCH_BYTES = 16 * 1024;
  */
 export const DIRECT_TRANSFORM_BYTES = 6 * 1024;
 
+/**
+ * Spare bytes a producer leaves in front of and after a view in its own buffer (socket
+ * reads, merged upload grains, a transform's own output) so that a later transform of it
+ * asking for at most TRANSFORM_MAX_ROOM bytes of headroom and of tailroom reads it in place
+ * instead of copying it. A direct transform needs at most 15 + headroom rounded up to a
+ * block in front and 15 + tailroom after.
+ */
+export const TRANSFORM_FRONT_ROOM = 32;
+export const TRANSFORM_BACK_ROOM = 32;
+export const TRANSFORM_MAX_ROOM = 16;
+
+/** Diagnostic counters for benchmarks and checks: direct transforms by input handling. */
+export const transformStats = { inPlace: 0, copied: 0 };
+
 const BLOCK = 16;
 const COUNTER_MASK = (1n << 128n) - 1n;
 const EMPTY = new Uint8Array();
+/** Read-only zero input for keystream generation; never written, so it is shared by every cipher. */
+const ZERO_INPUT = new Uint8Array(KEYSTREAM_PREFETCH_BYTES + BLOCK);
 
 /**
  * Streaming AES-256-CTR with an explicit 128-bit counter and byte position.
@@ -21,8 +37,12 @@ const EMPTY = new Uint8Array();
  * Small inputs are XORed against keystream generated ahead in at least
  * KEYSTREAM_PREFETCH_BYTES, so a stream of small MTProto packets costs one
  * WebCrypto round trip per prefetch window instead of one per packet. Large
- * inputs are handed to WebCrypto directly, zero-padded to block boundaries; the
- * padding's ciphertext is the unused keystream of the final block and is kept
+ * inputs are handed to WebCrypto directly, extended to block boundaries. When the
+ * input's own buffer holds the bytes just before and after the view (a socket read
+ * buffer with slack, a frame inside a carrier message, a grain allocated with slack)
+ * those neighbor bytes are encrypted along with it instead of copying the input
+ * into a padded buffer; they are only read, never written. The neighbors' output
+ * is discarded in front, and XORed back into keystream at the end, which is kept
  * for the next call. Neither path changes any output byte.
  */
 export class StreamingAes256Ctr {
@@ -43,24 +63,24 @@ export class StreamingAes256Ctr {
   static async create(key: Uint8Array, counter: Uint8Array): Promise<StreamingAes256Ctr> {
     if (key.byteLength !== 32) throw new Error('AES-256 key must be 32 bytes');
     if (counter.byteLength !== 16) throw new Error('AES-CTR counter must be 16 bytes');
-    const temporary = key.slice();
-    try {
-      const imported = await crypto.subtle.importKey('raw', temporary, 'AES-CTR', false, ['encrypt']);
-      const view = new DataView(counter.buffer, counter.byteOffset, BLOCK);
-      return new StreamingAes256Ctr(imported, (view.getBigUint64(0) << 64n) | view.getBigUint64(8));
-    } finally { temporary.fill(0); }
+    // importKey copies the key bytes; the caller zeroizes its own buffer.
+    const imported = await crypto.subtle.importKey('raw', key as Uint8Array<ArrayBuffer>, 'AES-CTR', false, ['encrypt']);
+    const view = new DataView(counter.buffer, counter.byteOffset, BLOCK);
+    return new StreamingAes256Ctr(imported, (view.getBigUint64(0) << 64n) | view.getBigUint64(8));
   }
 
   /**
    * Transforms `input` and advances the stream. With `headroom`, the returned view
    * starts at least that many bytes into its buffer and the caller owns those
    * leading bytes (used to prepend a frame header without copying the payload).
+   * With `tailroom`, the returned view also has at least that many bytes after it in its
+   * buffer, so it can itself be transformed again without a copy.
    */
-  async transform(input: Uint8Array, headroom = 0): Promise<Uint8Array> {
+  async transform(input: Uint8Array, headroom = 0, tailroom = 0): Promise<Uint8Array> {
     if (this.#closed) throw new Error('AES-CTR state is closed');
     const length = input.byteLength;
-    if (length >= DIRECT_TRANSFORM_BYTES && !this.#cached(length)) return this.#direct(input, headroom);
-    const output = headroom ? new Uint8Array(headroom + length).subarray(headroom) : new Uint8Array(length);
+    if (length >= DIRECT_TRANSFORM_BYTES && !this.#cached(length)) return this.#direct(input, headroom, tailroom);
+    const output = headroom || tailroom ? new Uint8Array(headroom + length + tailroom).subarray(headroom, headroom + length) : new Uint8Array(length);
     let offset = 0;
     while (offset < length) {
       if (!this.#cached(1)) {
@@ -98,7 +118,7 @@ export class StreamingAes256Ctr {
     return counter;
   }
 
-  async #direct(input: Uint8Array, headroom: number): Promise<Uint8Array> {
+  async #direct(input: Uint8Array, headroom: number, tailroom: number): Promise<Uint8Array> {
     const length = input.byteLength;
     const position = this.#position;
     const lead = position % BLOCK;
@@ -106,11 +126,23 @@ export class StreamingAes256Ctr {
     const extraBlocks = headroom > lead ? Math.ceil((headroom - lead) / BLOCK) : 0;
     const prefix = lead + extraBlocks * BLOCK;
     const total = prefix + length;
-    const paddedLength = Math.ceil(total / BLOCK) * BLOCK;
-    let source = input;
-    if (paddedLength !== length) {
+    const paddedLength = Math.ceil((total + tailroom) / BLOCK) * BLOCK;
+    const tail = paddedLength - total;
+    let source: Uint8Array<ArrayBuffer>;
+    let copied = false;
+    let tailInput: Uint8Array | undefined;
+    const buffer = input.buffer;
+    if (buffer instanceof ArrayBuffer && input.byteOffset >= prefix && buffer.byteLength - input.byteOffset - length >= tail) {
+      // Zero-copy: encrypt the view together with its neighbors in the same buffer.
+      source = new Uint8Array(buffer, input.byteOffset - prefix, paddedLength);
+      // Snapshot the few trailing neighbor bytes now; they turn ciphertext back into keystream.
+      if (tail) tailInput = source.slice(total);
+      transformStats.inPlace++;
+    } else {
       source = new Uint8Array(paddedLength);
       source.set(input, prefix);
+      copied = true;
+      transformStats.copied++;
     }
     const counter = this.#counterAt((position - lead) / BLOCK - extraBlocks);
     // Advance before awaiting so state stays consistent even if a caller races.
@@ -118,26 +150,36 @@ export class StreamingAes256Ctr {
     this.#position = end;
     let result: Uint8Array;
     try {
-      result = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-CTR', counter, length: 128 }, this.#key, source as Uint8Array<ArrayBuffer>));
-    } finally { if (source !== input) source.fill(0); }
+      result = new Uint8Array(await crypto.subtle.encrypt({ name: 'AES-CTR', counter, length: 128 }, this.#key, source));
+    } finally { if (copied) source.fill(0); }
     if (this.#closed) { result.fill(0); throw new Error('AES-CTR state is closed'); }
     if (this.#position === end) {
-      // Zero padding encrypts to the rest of the final block's keystream.
       this.#keystream.fill(0);
-      this.#keystream = total === paddedLength ? EMPTY : result.slice(total);
+      if (tail === 0) this.#keystream = EMPTY;
+      else {
+        // Ciphertext XOR plaintext is keystream; a copied source's padding is zero.
+        const keystream = result.slice(total);
+        if (tailInput) for (let index = 0; index < tail; index++) keystream[index]! ^= tailInput[index]!;
+        this.#keystream = keystream;
+      }
       this.#keystreamStart = end;
     }
-    return total === length && paddedLength === length ? result : result.subarray(prefix, total);
+    // Only the output view leaves this method: the bytes around it are spare room for the
+    // caller and must not carry keystream or neighbor plaintext.
+    if (prefix) result.fill(0, 0, prefix);
+    if (tail) result.fill(0, total);
+    return prefix === 0 && tail === 0 ? result : result.subarray(prefix, total);
   }
 
   async #refill(needed: number): Promise<void> {
     const position = this.#position;
     const lead = position % BLOCK;
     const blocks = Math.ceil(Math.max(needed + lead, KEYSTREAM_PREFETCH_BYTES) / BLOCK);
+    const bytes = blocks * BLOCK;
     const keystream = new Uint8Array(await crypto.subtle.encrypt(
       { name: 'AES-CTR', counter: this.#counterAt((position - lead) / BLOCK), length: 128 },
       this.#key,
-      new Uint8Array(blocks * BLOCK)
+      bytes <= ZERO_INPUT.byteLength ? ZERO_INPUT.subarray(0, bytes) : new Uint8Array(bytes)
     ));
     this.#keystream.fill(0);
     this.#keystream = keystream;

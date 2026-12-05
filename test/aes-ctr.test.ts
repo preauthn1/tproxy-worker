@@ -1,7 +1,7 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
 import { webcrypto } from 'node:crypto';
 import { describe, expect, it } from 'vitest';
-import { DIRECT_TRANSFORM_BYTES, KEYSTREAM_PREFETCH_BYTES, StreamingAes256Ctr } from '../src/aes-ctr';
+import { DIRECT_TRANSFORM_BYTES, KEYSTREAM_PREFETCH_BYTES, StreamingAes256Ctr, TRANSFORM_BACK_ROOM, TRANSFORM_FRONT_ROOM, TRANSFORM_MAX_ROOM, transformStats } from '../src/aes-ctr';
 import { concatenate } from './obfuscated2-vectors';
 
 async function reference(key: Uint8Array, counter: Uint8Array, input: Uint8Array): Promise<Uint8Array> {
@@ -72,6 +72,35 @@ describe('StreamingAes256Ctr', () => {
     new Uint8Array(first.buffer).fill(0);
     const second = await cipher.transform(input.subarray(DIRECT_TRANSFORM_BYTES + 3));
     expect(second).toEqual(expected.subarray(DIRECT_TRANSFORM_BYTES + 3));
+  });
+
+  it('reads a roomy input in place, never writes it, and leaves no keystream around the output', async () => {
+    const key = Uint8Array.from({ length: 32 }, (_, index) => index + 1);
+    const counter = new Uint8Array(16).fill(0xfe);
+    const sizes = [7, 64 * 1024, 9, 70_000 + 3, DIRECT_TRANSFORM_BYTES + 1];
+    const input = Uint8Array.from({ length: sizes.reduce((sum, size) => sum + size, 0) }, (_, index) => (index * 13 + 1) & 0xff);
+    const expected = await reference(key, counter, input);
+    const cipher = await StreamingAes256Ctr.create(key, counter);
+    transformStats.inPlace = 0; transformStats.copied = 0;
+    const output: Uint8Array[] = [];
+    let offset = 0;
+    for (const size of sizes) {
+      const buffer = new Uint8Array(TRANSFORM_FRONT_ROOM + size + TRANSFORM_BACK_ROOM).fill(0xa5);
+      buffer.set(input.subarray(offset, offset + size), TRANSFORM_FRONT_ROOM);
+      const before = buffer.slice();
+      const result = await cipher.transform(buffer.subarray(TRANSFORM_FRONT_ROOM, TRANSFORM_FRONT_ROOM + size), 8, TRANSFORM_MAX_ROOM);
+      expect(buffer).toEqual(before);
+      expect(result.byteOffset).toBeGreaterThanOrEqual(8);
+      expect(result.buffer.byteLength - result.byteOffset - size).toBeGreaterThanOrEqual(TRANSFORM_MAX_ROOM);
+      const whole = new Uint8Array(result.buffer);
+      expect(whole.subarray(0, result.byteOffset).every((value) => value === 0)).toBe(true);
+      expect(whole.subarray(result.byteOffset + size).every((value) => value === 0)).toBe(true);
+      output.push(result.slice());
+      offset += size;
+    }
+    expect(concatenate(...output)).toEqual(expected);
+    expect(transformStats.copied).toBe(0);
+    expect(transformStats.inPlace).toBe(3);
   });
 
   it('rejects use after close', async () => {
