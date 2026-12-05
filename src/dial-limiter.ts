@@ -18,6 +18,17 @@ export class DialLimiter {
   get active(): number { return this.#active; }
   get queued(): number { return this.#queue.length; }
 
+  /**
+   * Takes a free slot without waiting, for an optional extra attempt (a staggered dial
+   * race). Returns null when a dial is queued or `ceiling` slots are already in use, so
+   * extra attempts leave headroom for other streams' first dials and never delay them.
+   */
+  tryAcquire(ceiling = this.#max): (() => void) | null {
+    if (this.#closed || this.#queue.length || this.#active >= Math.min(ceiling, this.#max)) return null;
+    this.#active++;
+    return this.#releaser();
+  }
+
   /** Resolves with a release function once a dial slot is available. */
   async acquire(signal?: AbortSignal): Promise<() => void> {
     if (this.#closed) throw new Error('dial limiter closed');

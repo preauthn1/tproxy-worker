@@ -1,5 +1,5 @@
 /* SPDX-License-Identifier: GPL-3.0-only */
-import { StreamingAes256Ctr } from './aes-ctr';
+import { StreamingAes256Ctr, TRANSFORM_BACK_ROOM, TRANSFORM_FRONT_ROOM, TRANSFORM_MAX_ROOM } from './aes-ctr';
 import type { DirectTelegramConnection } from './mtproxy';
 
 const DC_NAMES = ['pluto', 'venus', 'aurora', 'vesta', 'flora'] as const;
@@ -33,6 +33,8 @@ function validInit(init: Uint8Array): boolean {
 }
 
 class WssTelegramConnection implements DirectTelegramConnection {
+  /** write() re-encrypts its input; see DirectTelegramConnection.writeRoom. */
+  readonly writeRoom = TRANSFORM_MAX_ROOM;
   readonly #socket: WebSocket;
   readonly #tx: StreamingAes256Ctr;
   readonly #rx: StreamingAes256Ctr;
@@ -92,7 +94,9 @@ class WssTelegramConnection implements DirectTelegramConnection {
         this.#queue[this.#queueHead++] = undefined;
         if (this.#queueHead === this.#queue.length) { this.#queue = []; this.#queueHead = 0; }
         this.#queuedBytes -= value.byteLength;
-        yield await this.#rx.transform(value);
+        // Producer room around the plaintext lets the MTProxy terminator re-encrypt it for the
+        // client (with 8 bytes of frame headroom) in place instead of copying it.
+        yield await this.#rx.transform(value, TRANSFORM_FRONT_ROOM, TRANSFORM_BACK_ROOM);
         continue;
       }
       if (this.#error) throw this.#error;

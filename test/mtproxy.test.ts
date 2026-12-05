@@ -120,6 +120,35 @@ describe('MTProxy obfuscated2 termination', () => {
     expect(concatenate(...direct.writes)).toEqual(concatenate(Uint8Array.of(0xee, 0xee, 0xee, 0xee), vector.clearPayload));
   });
 
+  it('races the next allowlisted endpoint when the first one is slow and closes the loser', async () => {
+    const vector = await makeObfuscated2Vector({ dc: 2 });
+    const fast = new FakeDirectConnection();
+    const calls: string[] = [];
+    let slowSignal: AbortSignal | undefined;
+    const dialer: TelegramDialer = {
+      connect: vi.fn((endpoint, signal) => {
+        calls.push(endpoint.hostname);
+        if (calls.length === 1) { slowSignal = signal; return new Promise<DirectTelegramConnection>(() => undefined); }
+        return Promise.resolve(fast);
+      })
+    };
+    const terminator = new MtProxyTerminator(vector.secret, dialer, { dialStaggerMs: 5 });
+    await terminator.write(concatenate(vector.transformedHeader, vector.transformedPayload));
+    expect(calls).toEqual(['149.154.167.51', '95.161.76.100']);
+    expect(slowSignal?.aborted).toBe(true);
+    expect(concatenate(...fast.writes)).toEqual(concatenate(Uint8Array.of(0xee, 0xee, 0xee, 0xee), vector.clearPayload));
+    terminator.close();
+  });
+
+  it('passes the selected transport to the dialer', async () => {
+    const vector = await makeObfuscated2Vector({ tag: 0xdddddddd });
+    const connect = vi.fn(async () => new FakeDirectConnection());
+    const terminator = new MtProxyTerminator(vector.secret, { connect });
+    await terminator.write(vector.transformedHeader);
+    expect(connect).toHaveBeenCalledWith(expect.anything(), expect.anything(), 0xdddddddd);
+    terminator.close();
+  });
+
   it('closes a candidate whose marker write fails before trying the next allowlisted endpoint', async () => {
     const vector = await makeObfuscated2Vector({ dc: 1, tag: 0xdddddddd });
     const failed = new FakeDirectConnection();
