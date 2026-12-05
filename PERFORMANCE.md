@@ -259,3 +259,64 @@ why the threshold was tuned in workerd.
   inside the outbound connection limits.
 - `websocket-lanes` stays the default. `CARRIER_MODE=websocket` uses one Worker
   request and one Durable Object request per session instead of one per stream.
+
+## Phase 4: bandwidth (2026-12)
+
+### Changes
+
+- Socket reads. workerd hands a BYOB read only 4 KiB of socket data unless the read asks
+  for more, so a 64 KiB DC burst cost sixteen reads, transforms, frames and loop turns.
+  `TransportPacketTracker` follows the MTProto transport framing the client selected
+  (abridged, intermediate, padded intermediate, quick ACK tokens) and each read uses
+  `readAtLeast` for the rest of the current packet or header only, so a small reply is
+  never held back. An implausible stream switches the tracker off (plain reads).
+- DC dialing. `staggeredRace` (RFC 8305 style): the next allowlisted endpoint joins after
+  250 ms while earlier attempts are still connecting, a failed attempt is replaced at
+  once, the WSS fallback joins after 1.5 s or when every TCP attempt failed. Losers are
+  aborted and late winners closed. Extra attempts only take free session dial slots
+  (`DialLimiter.tryAcquire`) and never delay a queued first dial. Normally the first
+  endpoint connects within the delay and nothing else is opened.
+- Batcher merge. Packs are built in one reused buffer when the consumer copies during the
+  call (`WebSocket.send` in workerd copies the bytes under the isolate lock), instead of a
+  fresh zero-filled 512 KiB allocation per pack.
+- AES-CTR. A direct transform reads its input in place when the buffer has spare bytes
+  around the view (socket read buffers, upload grains and WSS outputs are allocated with
+  that room) instead of copying it into a block-aligned buffer; neighbor bytes are only
+  read, their keystream is recovered by XOR, and the spare bytes of every output are
+  zeroed. Keystream refills share one read-only zero input.
+- Upload path. Each stream keeps one upload collector; DATA payloads are queued as views
+  of the carrier message and copied at most once (merged, or a lone small payload).
+- Request path. Token decoding without string building and with the HMAC prefix cached;
+  stateless session tokens are verified once per isolate (bound to key and host, expiry
+  checked on every hit); bridge capability memoized per secret and host; bounded body
+  read with one copy; no extra copies before digest, sign, importKey or registry calls;
+  one shared dialer.
+
+### Measurements
+
+Local workerd (`wrangler dev --local`, wrangler 4.125.0), one isolate running the base
+tree (commit 28e2400) and this tree side by side: loopback TCP source and sink, real
+WebCrypto, real `MtProxyTerminator`, `RelayCore`, `LaneRouter` and a `WebSocketPair`.
+The source sends MTProto intermediate framing (mostly 128 KiB file parts). Medians of
+interleaved runs; local evidence, not production throughput.
+
+| Direction | Base | This change |
+| --- | ---: | ---: |
+| Downlink, 256 MiB x 7 | 172.5 MiB/s | 512.0 MiB/s |
+| Downlink, 128 MiB x 5 | 197.4 MiB/s | 647.6 MiB/s |
+| Uplink, 256 MiB x 7 | 802.5 MiB/s | 941.2 MiB/s |
+| Uplink, 128 MiB x 5 | 691.9 MiB/s | 831.2 MiB/s |
+
+Both directions were checked byte for byte on 32 MiB (0 mismatches). With 4 KiB reads
+restored the downlink matched the base (175.3 vs 175.2 MiB/s), so the downlink gain is
+the read size. Raw socket reads alone: 4 KiB reads 344-425 MiB/s, 64 KiB reads about
+1,778 MiB/s.
+
+Local E2E against Telegram DC1, DC2, DC4 and DC5 passed; every dial connected on its
+first attempt.
+
+### Not changed
+
+- The pack copy itself (frames are still copied once into the pack).
+- A Telegram WSS message has no spare room, so its decrypt still copies once.
+- Stateless lanes still need Workers Paid for sustained traffic (CPU limits).
