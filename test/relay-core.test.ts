@@ -454,6 +454,25 @@ describe('relay session state and flow control', () => {
     core.close();
   });
 
+  it('queues a large single upload payload as a view and merges small ones with one copy', async () => {
+    const { core, connection } = fixture();
+    const writes: Uint8Array[] = [];
+    connection.write = vi.fn(async (data: Uint8Array) => { writes.push(data); });
+    await core.receive(encodeFrame(FrameType.Open, 1));
+    const large = encodeFrame(FrameType.Data, 1, new Uint8Array(40 * 1024).fill(4));
+    await core.receive(large);
+    await settle();
+    expect(writes[0]!.buffer).toBe(large.buffer);
+    const small = new Uint8Array([...encodeFrame(FrameType.Data, 1, Uint8Array.of(1, 2)), ...encodeFrame(FrameType.Data, 1, Uint8Array.of(3))]);
+    await core.receive(small);
+    await settle();
+    expect(Array.from(writes[1]!)).toEqual([1, 2, 3]);
+    expect(writes[1]!.buffer).not.toBe(small.buffer);
+    expect(writes[1]!.byteOffset).toBeGreaterThanOrEqual(16);
+    expect(core.pendingBytes).toBe(0);
+    core.close();
+  });
+
   it('closes all backends when the session closes', async () => {
     const { core, connection } = fixture();
     await core.receive(encodeFrame(FrameType.Open, 1));

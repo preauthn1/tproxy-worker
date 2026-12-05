@@ -1,3 +1,4 @@
+import { TRANSFORM_BACK_ROOM, TRANSFORM_FRONT_ROOM } from './aes-ctr';
 import { diag, errorKind } from './diag';
 import { FRAME_HEADER_BYTES, FrameType, INITIAL_STREAM_CREDIT, RELAY_DATA_CHUNK, encodeFrame, encodeFrameInPlace, parseClientBatch, windowAmount, windowPayload, type Frame } from './frame';
 import { GrainCollector } from './grain';
@@ -9,6 +10,13 @@ const MAX_STREAM_PENDING_BYTES = 8 * 1024 * 1024;
 const MAX_STREAM_PENDING_ITEMS = 1024;
 const WRITER_WORK_ITEMS = 256;
 const DEFAULT_WRITE_TIMEOUT_MS = 30_000;
+/**
+ * Upload grains: adjacent DATA payloads of one stream are merged with a single copy into a
+ * buffer that leaves the cipher room to decrypt it in place. A lone payload shorter than
+ * half a chunk is copied so it does not keep the whole carrier message alive; a larger one
+ * is passed on as a view of the message without a copy.
+ */
+const UPLOAD_GRAIN = { frontRoom: TRANSFORM_FRONT_ROOM, backRoom: TRANSFORM_BACK_ROOM, copyBelow: RELAY_DATA_CHUNK / 2 } as const;
 
 function wakeAll(waiters: Array<() => void>): void {
   if (waiters.length === 0) return;
@@ -34,6 +42,8 @@ export interface TelegramConnectorLike {
 
 interface StreamState {
   connection: TelegramConnection;
+  /** Reused per carrier message; always drained before #apply returns. */
+  upload: GrainCollector;
   receiveCredit: number;
   sendCredit: number;
   creditWaiters: Array<() => void>;
@@ -82,6 +92,8 @@ export class RelayCore {
   #pendingItems = 0;
   #pendingDownlinkBytes = 0;
   readonly #downlinkWaiters: Array<() => void> = [];
+  /** Streams that received DATA in the carrier message being applied; reused, emptied after use. */
+  readonly #uploadIds: number[] = [];
   #windowTimer: ReturnType<typeof setTimeout> | undefined;
   #writeTimer: ReturnType<typeof setTimeout> | undefined;
   readonly #writeTimeoutMs: number;
@@ -171,7 +183,7 @@ export class RelayCore {
   #apply(frames: Frame[], reservation: { bytes: number; items: number }): void {
     let unusedBytes = reservation.bytes;
     let unusedItems = reservation.items;
-    const uploads = new Map<number, GrainCollector>();
+    const uploadIds = this.#uploadIds;
     try {
       for (const frame of frames) {
         if (frame.streamId === 0) continue;
@@ -192,6 +204,7 @@ export class RelayCore {
           }
           const stream: StreamState = {
             connection,
+            upload: new GrainCollector(RELAY_DATA_CHUNK, UPLOAD_GRAIN),
             receiveCredit: INITIAL_STREAM_CREDIT,
             sendCredit: INITIAL_STREAM_CREDIT,
             creditWaiters: [],
@@ -217,14 +230,10 @@ export class RelayCore {
           if (!stream) continue;
           stream.receiveCredit -= frame.payload.byteLength;
           stream.upBytes += frame.payload.byteLength;
-          let collector = uploads.get(frame.streamId);
-          if (!collector) {
-            collector = new GrainCollector(RELAY_DATA_CHUNK);
-            uploads.set(frame.streamId, collector);
-          }
-          // The carrier batch is exclusively owned. Large payloads are kept as views
-          // (no copy); small ones are copied so they do not pin the whole batch.
-          collector.push(frame.payload.byteLength >= RELAY_DATA_CHUNK / 2 ? frame.payload : frame.payload.slice());
+          // The carrier message is exclusively owned, so payloads are queued as views; take()
+          // below copies each byte at most once (see UPLOAD_GRAIN).
+          if (stream.upload.empty) uploadIds.push(frame.streamId);
+          stream.upload.push(frame.payload);
         } else if (frame.type === FrameType.Window) {
           const stream = this.#streams.get(frame.streamId);
           if (stream) {
@@ -242,9 +251,11 @@ export class RelayCore {
           this.#closeStream(frame.streamId, false);
         }
       }
-      for (const [id, collector] of uploads) {
+      for (const id of uploadIds) {
         const stream = this.#streams.get(id);
+        // A stream closed later in the same message already dropped its accounting.
         if (!stream) continue;
+        const collector = stream.upload;
         for (let grain = collector.take(); grain; grain = collector.take()) {
           const cost = grain.byteLength + QUEUE_ITEM_COST;
           stream.pendingWriteCost += cost;
@@ -257,6 +268,8 @@ export class RelayCore {
         this.#startWriter(id, stream);
       }
     } finally {
+      for (const id of uploadIds) this.#streams.get(id)?.upload.clear();
+      uploadIds.length = 0;
       this.#releasePending(unusedBytes, unusedItems);
     }
   }
@@ -430,6 +443,7 @@ export class RelayCore {
     stream.writes = [];
     stream.writeHead = 0;
     stream.writeDeadline = 0;
+    stream.upload.clear();
     this.#wakeWriter(stream);
     this.#rememberClosed(id);
     stream.connection.close();
