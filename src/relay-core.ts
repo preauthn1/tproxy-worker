@@ -20,7 +20,9 @@ const UPLOAD_GRAIN = { frontRoom: TRANSFORM_FRONT_ROOM, backRoom: TRANSFORM_BACK
 
 function wakeAll(waiters: Array<() => void>): void {
   if (waiters.length === 0) return;
-  for (const wake of waiters.splice(0)) wake();
+  const pending = waiters.slice();
+  waiters.length = 0;
+  for (const wake of pending) wake();
 }
 
 export interface TelegramConnection {

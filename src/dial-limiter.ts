@@ -11,12 +11,13 @@ export class DialLimiter {
   readonly #maxQueue: number;
   #active = 0;
   readonly #queue: Waiter[] = [];
+  #queueHead = 0;
   #closed = false;
 
   constructor(maxConcurrent = 4, maxQueue = 256) { this.#max = maxConcurrent; this.#maxQueue = maxQueue; }
 
   get active(): number { return this.#active; }
-  get queued(): number { return this.#queue.length; }
+  get queued(): number { return this.#queue.length - this.#queueHead; }
 
   /**
    * Takes a free slot without waiting, for an optional extra attempt (a staggered dial
@@ -34,14 +35,13 @@ export class DialLimiter {
     if (this.#closed) throw new Error('dial limiter closed');
     if (signal?.aborted) throw new Error('dial cancelled');
     if (this.#active < this.#max) { this.#active++; return this.#releaser(); }
-    if (this.#queue.length >= this.#maxQueue) throw new DialQueueFull();
+    if (this.#queue.length - this.#queueHead >= this.#maxQueue) throw new DialQueueFull();
     await new Promise<void>((resolve, reject) => {
       const waiter: Waiter = { resolve, reject, signal };
       if (signal) {
         waiter.onAbort = () => {
-          const index = this.#queue.indexOf(waiter);
-          if (index >= 0) this.#queue.splice(index, 1);
-          reject(new Error('dial cancelled'));
+          const index = this.#queue.indexOf(waiter, this.#queueHead);
+          if (index >= 0) { this.#queue[index] = undefined as never; reject(new Error('dial cancelled')); }
         };
         signal.addEventListener('abort', waiter.onAbort, { once: true });
       }
@@ -53,7 +53,11 @@ export class DialLimiter {
   close(): void {
     if (this.#closed) return;
     this.#closed = true;
-    for (const waiter of this.#queue.splice(0)) {
+    const pending = this.#queue.slice(this.#queueHead);
+    this.#queue.length = 0;
+    this.#queueHead = 0;
+    for (const waiter of pending) {
+      if (!waiter) continue;
       if (waiter.onAbort) waiter.signal?.removeEventListener('abort', waiter.onAbort);
       waiter.reject(new Error('dial limiter closed'));
     }
@@ -64,7 +68,10 @@ export class DialLimiter {
     return () => {
       if (released) return;
       released = true;
-      const next = this.#queue.shift();
+      let next: Waiter | undefined;
+      while (this.#queueHead < this.#queue.length && !next) next = this.#queue[this.#queueHead++];
+      if (this.#queueHead === this.#queue.length) { this.#queue.length = 0; this.#queueHead = 0; }
+      else if (this.#queueHead >= 64 && this.#queueHead * 2 >= this.#queue.length) { this.#queue.splice(0, this.#queueHead); this.#queueHead = 0; }
       if (next) {
         if (next.onAbort) next.signal?.removeEventListener('abort', next.onAbort);
         next.resolve();
