@@ -16,6 +16,9 @@ import { dialTelegramWss } from './wss';
 
 interface LaneEnv { WEB_SECRET: string; WSS_FALLBACK?: string | undefined }
 
+/** Stateless; one per isolate. */
+const DIALER = new CloudflareTelegramDialer();
+
 // Best-effort, isolate-local accounting (a session's lanes may land on different isolates).
 const MAX_TRACKED_SESSIONS = 4096;
 const MAX_ACTIVE_LANES = 128;
@@ -79,7 +82,7 @@ export function statelessLane(env: LaneEnv, token: string, expiresAt: number, st
   server.binaryType = 'arraybuffer';
   const openedAt = Date.now();
   let closed = false;
-  const router = new LaneRouter(1);
+  const router = new LaneRouter(1, { reuseOutput: true });
   router.attach(streamId, server);
 
   const secret = decodeSecret(env.WEB_SECRET);
@@ -87,7 +90,7 @@ export function statelessLane(env: LaneEnv, token: string, expiresAt: number, st
   try {
     core = new RelayCore({
       limits: { ...DEFAULT_LIMITS, maxStreams: 1, maxPendingBytes: LANE_MAX_PENDING_BYTES, maxPendingItems: LANE_MAX_PENDING_ITEMS },
-      connector: new TelegramConnector(secret, new CloudflareTelegramDialer(), {
+      connector: new TelegramConnector(secret, DIALER, {
         dialTimeoutMs: 5_000,
         fallbackOnly: env.WSS_FALLBACK === 'force',
         fallback: env.WSS_FALLBACK === '0' ? undefined : (dc, tag, signal) => dialTelegramWss(dc, tag, { timeoutMs: 5_000, signal })

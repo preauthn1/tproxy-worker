@@ -1,22 +1,35 @@
 const CONTEXT = 'tdesktop-web-proxy-bridge-v1\n';
 
-function fromHex(value: string): Uint8Array {
-  if (!/^[0-9a-fA-F]+$/.test(value) || value.length % 2 !== 0) throw new Error('invalid hexadecimal secret');
+function hexDigit(code: number): number {
+  if (code >= 48 && code <= 57) return code - 48;
+  const lower = code | 0x20;
+  if (lower >= 97 && lower <= 102) return lower - 87;
+  return -1;
+}
+
+function fromHex(value: string): Uint8Array<ArrayBuffer> {
+  if (value.length % 2 !== 0) throw new Error('invalid hexadecimal secret');
   const result = new Uint8Array(value.length / 2);
-  for (let index = 0; index < result.length; index++) result[index] = Number.parseInt(value.slice(index * 2, index * 2 + 2), 16);
+  for (let index = 0; index < result.length; index++) {
+    const high = hexDigit(value.charCodeAt(index * 2));
+    const low = hexDigit(value.charCodeAt(index * 2 + 1));
+    if (high < 0 || low < 0) { result.fill(0); throw new Error('invalid hexadecimal secret'); }
+    result[index] = (high << 4) | low;
+  }
   return result;
 }
 
-export function decodeSecret(value: string): Uint8Array {
+export function decodeSecret(value: string): Uint8Array<ArrayBuffer> {
   const trimmed = value.trim();
-  let decoded: Uint8Array;
+  let decoded: Uint8Array<ArrayBuffer>;
   if (trimmed.length === 32 || trimmed.length === 34) decoded = fromHex(trimmed);
   else {
     const canonical = trimmed.replace(/-/g, '+').replace(/_/g, '/');
     const padded = canonical + '='.repeat((4 - canonical.length % 4) % 4);
     try {
       const binary = atob(padded);
-      decoded = Uint8Array.from(binary, (character) => character.charCodeAt(0));
+      decoded = new Uint8Array(binary.length);
+      for (let index = 0; index < binary.length; index++) decoded[index] = binary.charCodeAt(index);
     } catch { throw new Error('secret must be hex or base64url'); }
   }
   if (decoded.byteLength !== 16 && decoded.byteLength !== 17) throw new Error('secret must decode to 16 bytes, optionally prefixed with dd');
@@ -30,13 +43,33 @@ export function base64Url(bytes: Uint8Array): string {
   return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
+const capabilityCache = new Map<string, Promise<string>>();
+const MAX_CAPABILITIES = 64;
+
+/** The bridge capability: base64url(HMAC-SHA256(secret, context || hostname)). */
 export async function deriveCapability(hostname: string, secret: Uint8Array): Promise<string> {
-  const keyBytes = Uint8Array.from(secret);
-  try {
-    const key = await crypto.subtle.importKey('raw', keyBytes.buffer, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-    const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(CONTEXT + hostname));
-    return base64Url(new Uint8Array(signature));
-  } finally { keyBytes.fill(0); }
+  // importKey copies the key bytes; the caller owns and zeroizes `secret`.
+  const key = await crypto.subtle.importKey('raw', secret as Uint8Array<ArrayBuffer>, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+  const signature = await crypto.subtle.sign('HMAC', key, new TextEncoder().encode(CONTEXT + hostname));
+  return base64Url(new Uint8Array(signature));
+}
+
+/**
+ * deriveCapability for the configured secret string, memoized per isolate by secret and
+ * hostname, so a bridge request does not decode the secret, import a key and sign every
+ * time. Bounded: the table is cleared when it reaches MAX_CAPABILITIES hostnames.
+ */
+export function cachedCapability(hostname: string, secretText: string): Promise<string> {
+  const cacheKey = `${secretText.trim()}\n${hostname}`;
+  let cached = capabilityCache.get(cacheKey);
+  if (!cached) {
+    const secret = decodeSecret(secretText);
+    cached = deriveCapability(hostname, secret).finally(() => secret.fill(0));
+    cached.catch(() => capabilityCache.delete(cacheKey));
+    if (capabilityCache.size >= MAX_CAPABILITIES) capabilityCache.clear();
+    capabilityCache.set(cacheKey, cached);
+  }
+  return cached;
 }
 
 export function randomToken(): string {

@@ -1,5 +1,5 @@
 import { bridgeResponse } from './bridge';
-import { decodeSecret, deriveCapability, validToken } from './capability';
+import { cachedCapability, decodeSecret, validToken } from './capability';
 import { FrameType, encodeFrame, parseHello } from './frame';
 import { DEFAULT_LIMITS } from './limits';
 import { publicResponse } from './public-site';
@@ -84,20 +84,25 @@ function internalRequest(path: string, token: string, init: RequestInit = {}): R
 }
 
 async function sha256Base64(bytes: Uint8Array): Promise<string> {
-  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', Uint8Array.from(bytes).buffer));
+  const digest = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes as Uint8Array<ArrayBuffer>));
   let binary = '';
   for (const byte of digest) binary += String.fromCharCode(byte);
   return btoa(binary);
 }
 
+/** Constant-time comparison of two strings by UTF-16 code unit (no encoder allocations). */
 function constantTimeEqual(left: string, right: string): boolean {
-  const a = new TextEncoder().encode(left);
-  const b = new TextEncoder().encode(right);
-  let difference = a.byteLength ^ b.byteLength;
-  const length = Math.max(a.byteLength, b.byteLength);
-  for (let index = 0; index < length; index++) difference |= (a[index] ?? 0) ^ (b[index] ?? 0);
+  let difference = left.length ^ right.length;
+  const length = Math.max(left.length, right.length);
+  for (let index = 0; index < length; index++) {
+    difference |= (index < left.length ? left.charCodeAt(index) : 0) ^ (index < right.length ? right.charCodeAt(index) : 0);
+  }
   return difference === 0;
 }
+
+const WELCOME = encodeFrame(FrameType.Welcome, 0);
+/** Stateless; one per isolate. */
+const DIALER = new CloudflareTelegramDialer();
 
 export class BootstrapRegistry {
   readonly #state: DurableObjectState;
@@ -218,7 +223,7 @@ export class BootstrapRegistry {
   }
 
   #created(sessionToken: string, carrierMode: CarrierMode): Response {
-    return new Response(Uint8Array.from(encodeFrame(FrameType.Welcome, 0)).buffer, {
+    return new Response(WELCOME.slice(), {
       status: 200,
       headers: {
         'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store',
@@ -301,7 +306,8 @@ export class RelaySession {
       this.#socket = server;
       this.#batcher = new WebSocketBatcher((value) => server.send(value), {
         ...DEFAULT_WEBSOCKET_BATCHER_OPTIONS,
-        maxPendingBytes: DEFAULT_LIMITS.maxPendingBytes, maxPendingItems: DEFAULT_LIMITS.maxPendingItems
+        maxPendingBytes: DEFAULT_LIMITS.maxPendingBytes, maxPendingItems: DEFAULT_LIMITS.maxPendingItems,
+        reuseOutput: true
       });
       this.#core = this.#createCore((batch, control) => {
         try { this.#batcher?.send(batch, control); }
@@ -344,7 +350,7 @@ export class RelaySession {
     try {
       const factory = connectorFactories.get(this);
       return new RelayCore({
-        limits: DEFAULT_LIMITS, connector: factory ? factory(secret) : new TelegramConnector(secret, new CloudflareTelegramDialer(), {
+        limits: DEFAULT_LIMITS, connector: factory ? factory(secret) : new TelegramConnector(secret, DIALER, {
           dialTimeoutMs: 5_000,
           limiter: new DialLimiter(8, 256),
           fallbackOnly: this.#env.WSS_FALLBACK === 'force',
@@ -359,7 +365,7 @@ export class RelaySession {
   /** websocket-lanes: one WebSocket per shared stream id, all sharing this session's RelayCore. */
   #acceptLane(streamId: number): Response {
     if (!Number.isSafeInteger(streamId) || streamId <= 0 || streamId > 0xffffff) return new Response(null, { status: 404 });
-    const router = this.#router ??= new LaneRouter(DEFAULT_LIMITS.maxStreams);
+    const router = this.#router ??= new LaneRouter(DEFAULT_LIMITS.maxStreams, { reuseOutput: true });
     if (!router.canAttach(streamId)) {
       this.#lanesRejected++;
       diag('lane_rejected', { sid: this.#sid, stream: streamId, active: router.size, reused: router.has(streamId) ? 'active' : 'closed_or_full' });
@@ -522,7 +528,7 @@ async function createStatelessSession(request: Request, env: Env, host: string, 
   if (!consumeBootstrap(token, expiresAt)) { diag('session_create', { backend: 'stateless', status: 409 }); return hidden(env); }
   const sessionToken = await mintToken(key, 'session', host, STATELESS_SESSION_TTL_MS);
   diag('session_create', { backend: 'stateless', status: 200 });
-  return new Response(Uint8Array.from(encodeFrame(FrameType.Welcome, 0)).buffer, {
+  return new Response(WELCOME.slice(), {
     status: 200,
     headers: {
       'Content-Type': 'application/octet-stream', 'Cache-Control': 'no-store',
@@ -550,7 +556,7 @@ async function createSession(request: Request, env: Env, host: string): Promise<
   try { body = await readBoundedBody(request.body, CREATE_BODY_LIMIT, CREATE_BODY_DEADLINE_MS); }
   catch { return hidden(env); }
   const created = await registry.fetch(internalRequest('/create', token, {
-    method: 'POST', body: Uint8Array.from(body).buffer,
+    method: 'POST', body: body as Uint8Array<ArrayBuffer>,
     headers: {
       'Content-Type': 'application/octet-stream', 'X-Client-IP': request.headers.get('CF-Connecting-IP') || '',
       ...(region ? { [INTERNAL_REGION]: region } : {})
@@ -618,13 +624,10 @@ export default {
       const match = /^\?bridge=([A-Za-z0-9_-]{43})$/.exec(url.search);
       const bridge = match?.[1];
       if (bridge) {
-        let secret: Uint8Array | undefined;
-        try {
-          secret = decodeSecret(env.WEB_SECRET);
-          const expected = await deriveCapability(host, secret);
-          if (constantTimeEqual(bridge, expected)) return issueBridge(request, env, host);
-        } catch { return hidden(env); }
-        finally { secret?.fill(0); }
+        let expected: string;
+        try { expected = await cachedCapability(host, env.WEB_SECRET); }
+        catch { return hidden(env); }
+        if (constantTimeEqual(bridge, expected)) return issueBridge(request, env, host);
       }
     }
     if (env.HEALTH_PATH && url.pathname === env.HEALTH_PATH && request.method === 'GET') return health(env);

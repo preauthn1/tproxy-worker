@@ -85,7 +85,8 @@ export class SerializedInboundQueue<T> {
 export async function readBoundedBody(body: ReadableStream<Uint8Array> | null, limit: number, deadlineMs: number): Promise<Uint8Array> {
   if (!body) return new Uint8Array();
   const reader = body.getReader();
-  const chunks: Uint8Array[] = [];
+  // One fixed buffer of limit + 1 bytes: each chunk is copied once, straight into place.
+  const output = new Uint8Array(limit + 1);
   let bytes = 0;
   let timer: ReturnType<typeof setTimeout> | undefined;
   const deadline = new Promise<never>((_, reject) => {
@@ -96,16 +97,11 @@ export async function readBoundedBody(body: ReadableStream<Uint8Array> | null, l
       const { done, value } = await Promise.race([reader.read(), deadline]);
       if (done) break;
       if (!value?.byteLength) continue;
-      const remaining = limit + 1 - bytes;
-      const kept = value.subarray(0, Math.max(0, remaining)).slice();
-      chunks.push(kept);
-      bytes += kept.byteLength;
-      if (bytes > limit) throw new Error('body limit exceeded');
+      if (bytes + value.byteLength > limit) throw new Error('body limit exceeded');
+      output.set(value, bytes);
+      bytes += value.byteLength;
     }
-    const output = new Uint8Array(bytes);
-    let offset = 0;
-    for (const chunk of chunks) { output.set(chunk, offset); offset += chunk.byteLength; }
-    return output;
+    return output.subarray(0, bytes);
   } catch (error) {
     try { await reader.cancel(error); } catch { /* cancellation is best effort */ }
     throw error;

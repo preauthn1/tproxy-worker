@@ -14,33 +14,66 @@ const BODY_BYTES = 16; // 4-byte big-endian expiry (seconds) + 12-byte nonce
 const MAC_BYTES = 16;
 const encoder = new TextEncoder();
 const keyCache = new Map<string, Promise<CryptoKey>>();
+/**
+ * Session tokens already verified in this isolate, with their expiry. Every lane of a session
+ * presents the same token, so only the first lane pays for the HMAC. A token string is only
+ * stored after its MAC verified, and the expiry is still checked on every hit.
+ */
+const verifiedSessions = new Map<string, number>();
+/** The MAC key each memoized token was verified under; a different key never hits the memo. */
+const verifiedKeys = new Map<string, CryptoKey>();
+const MAX_VERIFIED_SESSIONS = 4096;
+/** Encoded `tproxy-token-v1\n<kind>\n<host>\n` prefixes; hosts are the few configured names. */
+const prefixCache = new Map<string, Uint8Array>();
+const MAX_PREFIXES = 64;
 
-function unBase64Url(value: string): Uint8Array {
-  const canonical = value.replace(/-/g, '+').replace(/_/g, '/');
-  const padded = canonical + '='.repeat((4 - canonical.length % 4) % 4);
-  return Uint8Array.from(atob(padded), (character) => character.charCodeAt(0));
-}
+const BASE64URL = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_';
+const BASE64URL_VALUE = new Int8Array(128).fill(-1);
+for (let index = 0; index < BASE64URL.length; index++) BASE64URL_VALUE[BASE64URL.charCodeAt(index)] = index;
 
-async function hmac(key: CryptoKey, message: Uint8Array): Promise<Uint8Array> {
-  return new Uint8Array(await crypto.subtle.sign('HMAC', key, Uint8Array.from(message).buffer));
+/**
+ * Decodes a 43-character base64url token into 32 bytes, or null when it is not the
+ * canonical encoding (the two unused trailing bits must be zero). No string building.
+ */
+function decodeToken(value: string): Uint8Array<ArrayBuffer> | null {
+  if (value.length !== 43) return null;
+  const output = new Uint8Array(BODY_BYTES + MAC_BYTES);
+  let bits = 0;
+  let accumulator = 0;
+  let offset = 0;
+  for (let index = 0; index < 43; index++) {
+    const code = value.charCodeAt(index);
+    const digit = code < 128 ? BASE64URL_VALUE[code]! : -1;
+    if (digit < 0) return null;
+    accumulator = ((accumulator << 6) | digit) & 0xffffff;
+    bits += 6;
+    if (bits >= 8) {
+      bits -= 8;
+      output[offset++] = (accumulator >>> bits) & 0xff;
+    }
+  }
+  // 43 characters carry 258 bits: 256 data bits and 2 bits that must be zero.
+  return offset === output.byteLength && (accumulator & ((1 << bits) - 1)) === 0 ? output : null;
 }
 
 /** Token MAC key: TOKEN_SECRET if configured, otherwise HMAC(WEB_SECRET, label). */
 export function tokenKey(env: { WEB_SECRET: string; TOKEN_SECRET?: string | undefined }): Promise<CryptoKey> {
-  const material = env.TOKEN_SECRET?.trim() ? `t:${env.TOKEN_SECRET.trim()}` : `w:${env.WEB_SECRET.trim().toLowerCase()}`;
+  // Cache key only; base64url secrets are case-sensitive, so case is not folded.
+  const material = env.TOKEN_SECRET?.trim() ? `t:${env.TOKEN_SECRET.trim()}` : `w:${env.WEB_SECRET.trim()}`;
   let cached = keyCache.get(material);
   if (!cached) {
     cached = (async () => {
-      let raw: Uint8Array;
+      let raw: Uint8Array<ArrayBuffer>;
       if (env.TOKEN_SECRET?.trim()) raw = encoder.encode(env.TOKEN_SECRET.trim());
       else {
         const secret = decodeSecret(env.WEB_SECRET);
         try {
-          const base = await crypto.subtle.importKey('raw', Uint8Array.from(secret).buffer, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
-          raw = await hmac(base, encoder.encode('tproxy-stateless-token-key-v1'));
+          // importKey and sign copy their inputs; the decoded secret is zeroized right after.
+          const base = await crypto.subtle.importKey('raw', secret, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']);
+          raw = new Uint8Array(await crypto.subtle.sign('HMAC', base, encoder.encode('tproxy-stateless-token-key-v1')));
         } finally { secret.fill(0); }
       }
-      try { return await crypto.subtle.importKey('raw', Uint8Array.from(raw).buffer, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']); }
+      try { return await crypto.subtle.importKey('raw', raw, { name: 'HMAC', hash: 'SHA-256' }, false, ['sign']); }
       finally { raw.fill(0); }
     })();
     cached.catch(() => keyCache.delete(material));
@@ -50,36 +83,63 @@ export function tokenKey(env: { WEB_SECRET: string; TOKEN_SECRET?: string | unde
   return cached;
 }
 
+function macPrefix(kind: TokenKind, host: string): Uint8Array {
+  const key = `${kind}\n${host}`;
+  let prefix = prefixCache.get(key);
+  if (!prefix) {
+    prefix = encoder.encode(`tproxy-token-v1\n${kind}\n${host}\n`);
+    if (prefixCache.size >= MAX_PREFIXES) prefixCache.clear();
+    prefixCache.set(key, prefix);
+  }
+  return prefix;
+}
+
+/** Full 32-byte HMAC over prefix || body; the token carries the first MAC_BYTES. */
 async function mac(key: CryptoKey, kind: TokenKind, host: string, body: Uint8Array): Promise<Uint8Array> {
-  const prefix = encoder.encode(`tproxy-token-v1\n${kind}\n${host}\n`);
+  const prefix = macPrefix(kind, host);
   const message = new Uint8Array(prefix.byteLength + body.byteLength);
   message.set(prefix);
   message.set(body, prefix.byteLength);
-  return (await hmac(key, message)).slice(0, MAC_BYTES);
+  return new Uint8Array(await crypto.subtle.sign('HMAC', key, message));
 }
 
 export async function mintToken(key: CryptoKey, kind: TokenKind, host: string, ttlMs: number, now = Date.now()): Promise<string> {
-  const body = new Uint8Array(BODY_BYTES);
-  new DataView(body.buffer).setUint32(0, Math.ceil((now + ttlMs) / 1000));
-  crypto.getRandomValues(body.subarray(4));
   const token = new Uint8Array(BODY_BYTES + MAC_BYTES);
-  token.set(body);
-  token.set(await mac(key, kind, host, body), BODY_BYTES);
+  const body = token.subarray(0, BODY_BYTES);
+  new DataView(token.buffer).setUint32(0, Math.ceil((now + ttlMs) / 1000));
+  crypto.getRandomValues(body.subarray(4));
+  token.set((await mac(key, kind, host, body)).subarray(0, MAC_BYTES), BODY_BYTES);
   return base64Url(token);
 }
 
 /** Returns the token expiry (ms since epoch) when valid, otherwise null. Constant-time MAC compare. */
 export async function verifyToken(key: CryptoKey, kind: TokenKind, host: string, value: string, now = Date.now()): Promise<number | null> {
+  const memoKey = kind === 'session' ? `${host}\n${value}` : undefined;
+  if (memoKey !== undefined) {
+    const known = verifiedSessions.get(memoKey);
+    if (known !== undefined && verifiedKeys.get(memoKey) === key) {
+      if (known > now) return known;
+      verifiedSessions.delete(memoKey);
+      verifiedKeys.delete(memoKey);
+      return null;
+    }
+  }
   if (!validToken(value)) return null;
-  let token: Uint8Array;
-  try { token = unBase64Url(value); } catch { return null; }
-  if (token.byteLength !== BODY_BYTES + MAC_BYTES || base64Url(token) !== value) return null;
-  const body = token.subarray(0, BODY_BYTES);
-  const expiresAt = new DataView(token.buffer, token.byteOffset, 4).getUint32(0) * 1000;
+  const token = decodeToken(value);
+  if (!token) return null;
+  const expiresAt = (token[0]! * 0x1000000 + ((token[1]! << 16) | (token[2]! << 8) | token[3]!)) * 1000;
   if (expiresAt <= now) return null;
-  const want = await mac(key, kind, host, body);
-  const got = token.subarray(BODY_BYTES);
+  const want = await mac(key, kind, host, token.subarray(0, BODY_BYTES));
   let difference = 0;
-  for (let index = 0; index < MAC_BYTES; index++) difference |= want[index]! ^ got[index]!;
-  return difference === 0 ? expiresAt : null;
+  for (let index = 0; index < MAC_BYTES; index++) difference |= want[index]! ^ token[BODY_BYTES + index]!;
+  if (difference !== 0) return null;
+  if (memoKey !== undefined) {
+    if (verifiedSessions.size >= MAX_VERIFIED_SESSIONS) {
+      for (const [entry, expiry] of verifiedSessions) if (expiry <= now) { verifiedSessions.delete(entry); verifiedKeys.delete(entry); }
+      if (verifiedSessions.size >= MAX_VERIFIED_SESSIONS) { verifiedSessions.clear(); verifiedKeys.clear(); }
+    }
+    verifiedSessions.set(memoKey, expiresAt);
+    verifiedKeys.set(memoKey, key);
+  }
+  return expiresAt;
 }
