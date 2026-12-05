@@ -98,6 +98,7 @@ describe('Worker and Durable Object integration', () => {
     const { response } = await bridge();
     const html = await response.text();
     expect(html).toContain('if(!hasPing){port.postMessage({t:\'traffic\',up:0,down:value.byteLength});port.postMessage(value,[value]);return}');
+    expect(html).toContain('offset===0&&end===value.byteLength?value:value.slice(offset,end)');
   });
 
   it('atomically exchanges a bootstrap and returns an idempotent creation result', async () => {

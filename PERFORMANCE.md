@@ -320,3 +320,18 @@ first attempt.
 - The pack copy itself (frames are still copied once into the pack).
 - A Telegram WSS message has no spare room, so its decrypt still copies once.
 - Stateless lanes still need Workers Paid for sustained traffic (CPU limits).
+
+## Phase 5: browser bridge hot-path cleanup (2026-12)
+
+### Changes
+
+- Replaced browser-side `splice(0, count)` queue drains with logical head indexes and bounded compaction for the shared carrier queue and per-lane upload queues.
+- Replaced closed-lane tombstone eviction by `shift()` with a head index and bounded compaction.
+- A validated single-frame carrier batch now crosses the bridge without an unnecessary `slice()`; multi-frame batches retain per-frame slicing because the bridge must split them.
+- The websocket-lanes early queue now drains from the logical head and resets the queue without shifting the whole array.
+
+### Verification
+
+- `tsc --noEmit`, source ESLint, Wrangler dry-run, `verify-light.ts`, bridge dump, and both native WebView simulations passed.
+- The full test suite was not run because this environment has a standing prohibition on pytest and the repository test command is a Vitest suite that is not authorized by that rule; deterministic and integration-adjacent checks above were run instead.
+- The change is structural and has no wire-format change. The browser bridge still validates the complete batch, intercepts stream-zero PING, and transfers no-PING batches once.
