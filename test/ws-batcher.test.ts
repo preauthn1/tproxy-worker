@@ -41,6 +41,22 @@ describe('small downlink aggregation and large direct send', () => {
     expect(output.every((value) => value.byteLength <= DEFAULT_WEBSOCKET_BATCHER_OPTIONS.packBytes)).toBe(true);
   });
 
+  it('builds packs in one reused buffer when emit consumes each value synchronously', () => {
+    const output: Uint8Array[] = [];
+    const buffers = new Set<ArrayBufferLike>();
+    const batcher = new WebSocketBatcher((value) => { buffers.add(value.buffer); output.push(value.slice()); }, { ...DEFAULT_WEBSOCKET_BATCHER_OPTIONS, reuseOutput: true });
+    const frames = Array.from({ length: 32 }, (_, index) => new Uint8Array(64 * 1024 + 8).fill(index));
+    for (const frame of frames) batcher.send(frame);
+    batcher.flush();
+    expect(output).toHaveLength(5);
+    expect(buffers.size).toBe(1);
+    let offset = 0;
+    for (const value of output) for (let index = 0; index < value.byteLength; index += 64 * 1024 + 8) {
+      expect(value[index]).toBe(frames[offset++]![0]);
+    }
+    expect(offset).toBe(32);
+  });
+
   it('preserves byte and item headroom for control after DATA fills its partition', () => {
     const output: Uint8Array[] = [];
     const batcher = new WebSocketBatcher((value) => output.push(value), {

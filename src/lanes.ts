@@ -62,8 +62,16 @@ export class LaneRouter {
   readonly #lanes = new Map<number, Lane>();
   readonly #used = new Set<number>();
   readonly #maxLanes: number;
+  readonly #reuseOutput: boolean;
 
-  constructor(maxLanes: number) { this.#maxLanes = maxLanes; }
+  /**
+   * `reuseOutput`: lane sockets copy each message during send() (workerd WebSocket), so
+   * every lane's batcher may build its packs in one shared reused buffer.
+   */
+  constructor(maxLanes: number, options: { reuseOutput?: boolean } = {}) {
+    this.#maxLanes = maxLanes;
+    this.#reuseOutput = options.reuseOutput === true;
+  }
 
   get size(): number { return this.#lanes.size; }
 
@@ -77,7 +85,8 @@ export class LaneRouter {
     const batcher = new WebSocketBatcher((value) => socket.send(value), {
       ...DEFAULT_WEBSOCKET_BATCHER_OPTIONS,
       maxPendingBytes: LANE_MAX_PENDING_BYTES,
-      maxPendingItems: LANE_MAX_PENDING_ITEMS
+      maxPendingItems: LANE_MAX_PENDING_ITEMS,
+      reuseOutput: this.#reuseOutput
     });
     this.#lanes.set(streamId, { socket, batcher, opened: false });
   }

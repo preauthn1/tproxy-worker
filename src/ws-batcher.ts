@@ -13,6 +13,12 @@ interface BatcherOptions {
   maxPendingItems?: number;
   controlReserveBytes?: number;
   controlReserveItems?: number;
+  /**
+   * Set only when emit() is finished with each value once it returns, as WebSocket.send()
+   * is: workerd copies the bytes during the call. Merged packs are then built in one reused
+   * isolate-wide buffer instead of a fresh zero-filled 512 KiB allocation per pack.
+   */
+  reuseOutput?: boolean;
 }
 
 export const DEFAULT_WEBSOCKET_BATCHER_OPTIONS: Readonly<BatcherOptions> = Object.freeze({
@@ -31,13 +37,14 @@ export class WebSocketBatcher {
 
   constructor(emit: (value: Uint8Array) => void, options: BatcherOptions) {
     this.#emit = emit;
-    this.#collector = new GrainCollector(options.packBytes);
+    this.#collector = new GrainCollector(options.packBytes, { reuse: options.reuseOutput === true });
     this.#options = {
       ...options,
       maxPendingBytes: options.maxPendingBytes ?? 12 * 1024 * 1024,
       maxPendingItems: options.maxPendingItems ?? 8192,
       controlReserveBytes: options.controlReserveBytes ?? 64 * 1024,
-      controlReserveItems: options.controlReserveItems ?? 64
+      controlReserveItems: options.controlReserveItems ?? 64,
+      reuseOutput: options.reuseOutput ?? false
     };
   }
 
@@ -68,6 +75,7 @@ export class WebSocketBatcher {
   flush(): void {
     if (this.#timer) clearTimeout(this.#timer);
     this.#timer = undefined;
+    // Each pack is emitted before the next take(), which may reuse the same buffer.
     for (let value = this.#collector.take(); value; value = this.#collector.take()) this.#emit(value);
     this.#items = 0;
   }
@@ -75,7 +83,7 @@ export class WebSocketBatcher {
   close(): void {
     if (this.#timer) clearTimeout(this.#timer);
     this.#timer = undefined;
-    while (this.#collector.take()) { /* discard during noexcept shutdown */ }
+    this.#collector.clear();
     this.#items = 0;
   }
 }
